@@ -22,7 +22,7 @@
     const replyContent = ref('');
 
     const defaultGuestbookConfig = {
-        enabled: false,
+        enabled: true,
         allowAnonymous: true,
     };
 

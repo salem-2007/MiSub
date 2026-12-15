@@ -129,7 +129,7 @@ export const DEFAULT_SETTINGS = {
     },
     // 留言板设置
     guestbook: {
-        enabled: false,
+        enabled: true,
         allowAnonymous: true,
     },
     // 自定义公开页设置

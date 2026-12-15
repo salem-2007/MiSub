@@ -74,7 +74,7 @@ export async function handleGuestbookGet(env) {
         const guestbookConfig = settings.guestbook || DEFAULT_SETTINGS.guestbook;
 
         // 如果功能未启用，返回空列表或错误状态
-        if (!guestbookConfig.enabled) {
+        if (guestbookConfig.enabled === false) {
             return createJsonResponse({
                 success: false,
                 message: '留言板功能未启用',
@@ -121,7 +121,7 @@ export async function handleGuestbookPost(request, env) {
         const settings = await storageAdapter.get(KV_KEY_SETTINGS).then((res) => res || {});
         const guestbookConfig = settings.guestbook || DEFAULT_SETTINGS.guestbook;
 
-        if (!guestbookConfig.enabled) {
+        if (guestbookConfig.enabled === false) {
             return createErrorResponse('留言板功能未启用', 403);
         }
 

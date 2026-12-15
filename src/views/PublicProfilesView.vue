@@ -53,9 +53,10 @@
         transition: { ...spring, delay: reduceMotion.value ? 0 : delay },
     });
     const inView = (i = 0) => ({
-        initial: reduceMotion.value ? { opacity: 1, y: 0 } : { opacity: 0, y: 16 },
+        // 初始不透明：滚动动画未触发/无 JS 观察时内容也可见，不长期空白
+        initial: reduceMotion.value ? { opacity: 1, y: 0 } : { opacity: 1, y: 16 },
         whileInView: { opacity: 1, y: 0 },
-        viewport: { once: true, margin: '-40px' },
+        viewport: { once: true, margin: '0px 0px 120px 0px' },
         transition: { ...spring, delay: reduceMotion.value ? 0 : Math.min(i, 5) * 0.06 },
     });
     const { showToast } = useToastStore();
@@ -70,6 +71,9 @@
     const qrExpanded = ref(new Set());
     const qrCanvases = ref({});
     const showGuestbook = ref(false);
+    const guestbookMessages = ref([]);
+    const guestbookLoading = ref(false);
+    const guestbookError = ref(false);
     // 客户端平台筛选：按 UA 识别当前平台，默认只展示该平台前 4 个
     const detectedPlatform = ref(null);
     const platformFilter = ref('all');
@@ -78,7 +82,6 @@
     const copyFeedback = ref(null); // { id, status: 'success' | 'error' }
     const copyStepState = ref('idle'); // idle | copied | error
     let copyFeedbackTimer = null;
-    const heroQrExpanded = ref(false);
 
     const CLIENTS = [
         { id: 'default', labelKey: 'shell.public.adaptive' },
@@ -95,6 +98,8 @@
 
     const announcement = computed(() => config.value.announcement);
     const guestbookConfig = computed(() => config.value.guestbook || {});
+    // 未配置时默认开启；只有管理员显式关闭（enabled === false）才隐藏评论区
+    const guestbookEnabled = computed(() => guestbookConfig.value.enabled !== false);
     const customPageConfig = computed(() => config.value.customPage || {});
     // Hero 两段标题（设置>公开页 heroTitle1/heroTitle2）合并为一行展示，
     // 不能只取 title1 把用户填的第二段丢掉。
@@ -109,6 +114,8 @@
         () => config.value.hero?.description || config.value.heroDescription || t('shell.public.heroLine')
     );
     const firstProfile = computed(() => profiles.value[0] || null);
+    // 单组：Hero 预览卡即唯一完整操作卡，下方不再重复同一张卡；多组：Hero 只摘要
+    const isSingleProfile = computed(() => profiles.value.length === 1);
     const totalNodes = computed(() =>
         profiles.value.reduce((sum, p) => sum + (Number(p.nodeCount) || 0), 0)
     );
@@ -129,11 +136,6 @@
             }),
         });
     });
-    const copyFirstLabel = computed(() =>
-        firstProfile.value?.name
-            ? t('shell.public.copyNamed', { name: firstProfile.value.name })
-            : t('shell.public.copyFirst')
-    );
     // Hero 右侧预览卡：只露链接域名，完整链接（含 token）不进 DOM 文本
     const heroLinkHost = computed(() => {
         const link = firstProfile.value ? baseLink(firstProfile.value) : '';
@@ -143,27 +145,33 @@
             return '';
         }
     });
-    const heroQrCanvas = ref(null);
+    // Hero 常驻二维码：用 dataURL <img> 渲染（不依赖 canvas 挂载时机），
+    // 随所选客户端链接变化；无链接/生成失败时显示占位说明，不留白框。
+    const heroQrDataUrl = ref('');
+    const heroQrFailed = ref(false);
     watch(
-        () => [firstProfile.value?.id, heroQrCanvas.value, heroQrExpanded.value],
-        async () => {
-            const profile = firstProfile.value;
-            const canvas = heroQrCanvas.value;
-            if (!profile || !canvas || !baseLink(profile)) return;
+        () => (firstProfile.value ? linkFor(firstProfile.value) : ''),
+        async (link) => {
+            heroQrDataUrl.value = '';
+            heroQrFailed.value = false;
+            if (!link) return;
             try {
-                await QRCode.toCanvas(canvas, baseLink(profile), {
-                    width: heroQrExpanded.value ? 196 : 112,
+                heroQrDataUrl.value = await QRCode.toDataURL(link, {
+                    width: 224,
                     margin: 1,
                     color: { dark: '#101014', light: '#ffffff' },
                 });
             } catch {
-                /* 预览二维码失败不打扰访客，卡片内仍可复制 */
+                heroQrFailed.value = true;
             }
         },
-        { flush: 'post' }
+        { immediate: true }
     );
     function scrollToFaq() {
         document.getElementById('public-faq')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    function scrollToProfiles() {
+        document.getElementById('public-profiles')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
     const clientPlatforms = computed(() => availablePlatforms(clients.value));
     // iOS 主要客户端固定保留这四个（在架时优先展示，顺序即此）
@@ -398,6 +406,38 @@
             loading.value = false;
         }
     }
+    async function fetchGuestbook() {
+        if (!guestbookEnabled.value) return;
+        guestbookLoading.value = true;
+        guestbookError.value = false;
+        try {
+            const data = await api.get('/api/public/guestbook');
+            if (data.success && Array.isArray(data.data)) {
+                guestbookMessages.value = data.data;
+            } else if (data.disabled) {
+                guestbookMessages.value = [];
+            } else {
+                guestbookError.value = true;
+            }
+        } catch {
+            guestbookError.value = true;
+        } finally {
+            guestbookLoading.value = false;
+        }
+    }
+    function guestbookTypeLabel(type) {
+        if (type === 'feature') return t('guestbook.typeFeature');
+        if (type === 'bug') return t('guestbook.typeBug');
+        return t('guestbook.typeGeneral');
+    }
+    function formatGuestbookTime(raw) {
+        const date = new Date(raw || 0);
+        if (!Number.isFinite(date.getTime()) || !raw) return '';
+        return date.toLocaleString(locale.value === 'en-US' ? 'en-US' : 'zh-CN', {
+            month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+        });
+    }
+    watch(guestbookEnabled, (enabled) => { if (enabled) fetchGuestbook(); }, { immediate: true });
     async function fetchClients() {
         try {
             const data = await api.get('/api/clients');
@@ -523,6 +563,21 @@
                         <span class="public-hero-preview-label">{{ t('shell.public.heroPreview') }}</span>
                         <strong class="public-hero-preview-name">{{ firstProfile.name }}</strong>
                         <p v-if="firstProfile.description" class="public-desc">{{ firstProfile.description }}</p>
+                        <!-- 预览信息：节点数 / 更新时间（后端聚合下发；未知时明示，不留空） -->
+                        <ul class="public-hero-preview-meta">
+                            <li>
+                                <GlassIcon name="nodes" :size="14" />
+                                {{
+                                    firstProfile.nodeCount != null
+                                        ? t('shell.public.nodesCount', { count: firstProfile.nodeCount })
+                                        : t('shell.public.nodesUnknown')
+                                }}
+                            </li>
+                            <li>
+                                <GlassIcon name="clock" :size="14" />
+                                {{ formatUpdated(firstProfile) || t('shell.public.updatedUnknown') }}
+                            </li>
+                        </ul>
                         <div
                             v-if="trafficRatio(firstProfile) != null"
                             class="public-traffic-bar"
@@ -531,14 +586,14 @@
                         >
                             <span :style="{ width: `${trafficRatio(firstProfile)}%` }"></span>
                         </div>
-                        <span v-if="formatTraffic(firstProfile)" class="public-hero-traffic">
-                            {{ formatTraffic(firstProfile) }}
+                        <span class="public-hero-traffic">
+                            {{ formatTraffic(firstProfile) || t('shell.public.trafficUnknown') }}
                         </span>
-                        <span v-if="heroLinkHost" class="public-hero-link">
+                        <span class="public-hero-link">
                             <GlassIcon name="link" :size="13" />
-                            {{ heroLinkHost }}/•••
+                            {{ heroLinkHost ? `${heroLinkHost}/•••` : t('shell.public.linkUnavailable') }}
                         </span>
-                        <label class="public-client-label public-hero-client">
+                        <label v-if="isSingleProfile" class="public-client-label public-hero-client">
                             <span>{{ t('shell.public.client') }}</span>
                             <select
                                 :value="clientOf(firstProfile)"
@@ -552,6 +607,7 @@
                         </label>
                         <!-- 复制订阅链接：首屏最高视觉优先级 -->
                         <GlassButton
+                            v-if="isSingleProfile"
                             variant="primary"
                             block
                             class="public-hero-copy-btn"
@@ -564,27 +620,13 @@
                                     : t('shell.public.copy')
                             }}
                         </GlassButton>
-                        <div class="public-hero-sub-actions">
+                        <div v-if="isSingleProfile" class="public-hero-sub-actions">
                             <GlassButton icon="download" @click="importLink(firstProfile)">
                                 {{ t('shell.public.import') }}
                             </GlassButton>
-                            <button
-                                type="button"
-                                class="public-hero-qr-btn"
-                                :class="{ 'is-open': heroQrExpanded }"
-                                :aria-expanded="heroQrExpanded"
-                                @click="heroQrExpanded = !heroQrExpanded"
-                            >
-                                <GlassIcon name="qr" :size="17" />
-                                {{
-                                    heroQrExpanded
-                                        ? t('shell.public.publicQrHide')
-                                        : t('shell.public.publicQrShow')
-                                }}
-                            </button>
                         </div>
                         <p
-                            v-if="copyFeedback?.id === firstProfile.id"
+                            v-if="isSingleProfile && copyFeedback?.id === firstProfile.id"
                             class="public-copy-feedback"
                             :class="`is-${copyFeedback.status}`"
                             :role="copyFeedback.status === 'error' ? 'alert' : 'status'"
@@ -600,13 +642,23 @@
                             }}
                         </p>
                         <span class="public-hero-clients">{{ t('shell.public.heroClients') }}</span>
+                        <a v-if="!isSingleProfile" href="#public-profiles" class="public-hero-secondary" @click.prevent="scrollToProfiles">
+                            {{ t('shell.public.groupsCount', { count: profiles.length }) }}
+                            <GlassIcon name="chevronRight" :size="16" />
+                        </a>
                     </div>
-                    <figure class="public-hero-qr" :class="{ 'is-expanded': heroQrExpanded }">
-                        <canvas
-                            ref="heroQrCanvas"
-                            :width="heroQrExpanded ? 196 : 112"
-                            :height="heroQrExpanded ? 196 : 112"
-                        ></canvas>
+                    <figure v-if="isSingleProfile" class="public-hero-qr">
+                        <img
+                            v-if="heroQrDataUrl"
+                            :src="heroQrDataUrl"
+                            :alt="t('shell.public.heroScan')"
+                            width="112"
+                            height="112"
+                        />
+                        <div v-else class="public-hero-qr-empty" role="status">
+                            <GlassIcon name="qr" :size="22" />
+                            <span>{{ t('shell.public.qrUnavailable') }}</span>
+                        </div>
                         <figcaption>{{ t('shell.public.heroScan') }}</figcaption>
                     </figure>
                 </Motion>
@@ -710,23 +762,11 @@
                 <li aria-hidden="true" class="public-step-arrow"><GlassIcon name="chevronRight" :size="15" /></li>
                 <li><span class="public-step-num">3</span>{{ t('shell.public.stepImport') }}</li>
             </ol>
-            <p
-                v-if="copyStepState !== 'idle'"
-                class="public-copy-feedback public-steps-feedback"
-                :class="copyStepState === 'copied' ? 'is-success' : 'is-error'"
-                :role="copyStepState === 'error' ? 'alert' : 'status'"
-            >
-                <GlassIcon :name="copyStepState === 'copied' ? 'check' : 'alert'" :size="15" />
-                {{
-                    copyStepState === 'copied'
-                        ? t('shell.public.publicCopySuccessNext')
-                        : t('shell.public.publicCopyErrorDetail')
-                }}
-            </p>
             </div>
 
             <section
-                v-if="!loading && !error && filteredProfiles.length"
+                v-if="!loading && !error && filteredProfiles.length && !isSingleProfile"
+                id="public-profiles"
                 class="public-grid"
                 :class="{ 'public-grid--single': filteredProfiles.length === 1 }"
             >
@@ -914,19 +954,57 @@
                     <p>{{ t(`shell.public.faq${n}A`) }}</p>
                 </details>
                 </Motion>
+            </section>
+
+            <section v-if="guestbookEnabled" id="public-guestbook" class="public-guestbook-section">
+                <div class="public-guestbook-head">
+                    <div>
+                        <h2>{{ t('shell.public.guestbookTitle') }}</h2>
+                        <p>{{ t('shell.public.guestbookHint') }}</p>
+                    </div>
+                    <GlassButton variant="primary" icon="message" @click="showGuestbook = true">
+                        {{ t('shell.public.guestbookWrite') }}
+                    </GlassButton>
+                </div>
                 <button
-                    v-if="guestbookConfig.enabled"
                     type="button"
                     class="surface-card public-guestbook-entry"
                     @click="showGuestbook = true"
                 >
                     <GlassIcon name="message" :size="22" />
                     <span class="public-guestbook-text">
-                        <strong>{{ t('publicProfiles.guestbook') }}</strong>
+                        <strong>{{ t('shell.public.guestbookWrite') }}</strong>
                         <small>{{ t('shell.public.guestbookHint') }}</small>
                     </span>
                     <GlassIcon name="chevronRight" :size="18" />
                 </button>
+                <div v-if="guestbookLoading" class="surface-card public-guestbook-state" role="status">
+                    {{ t('shell.public.guestbookLoading') }}
+                </div>
+                <div v-else-if="guestbookError" class="surface-card public-guestbook-state" role="alert">
+                    <p>{{ t('shell.public.guestbookLoadFailed') }}</p>
+                    <GlassButton @click="fetchGuestbook">{{ t('shell.public.retry') }}</GlassButton>
+                </div>
+                <div v-else-if="guestbookMessages.length === 0" class="surface-card public-guestbook-state" role="status">
+                    <GlassIcon name="message" :size="26" />
+                    <strong>{{ t('shell.public.guestbookEmpty') }}</strong>
+                    <small>{{ t('shell.public.guestbookEmptyHint') }}</small>
+                </div>
+                <ul v-else class="public-guestbook-list">
+                    <li v-for="msg in guestbookMessages" :key="msg.id" class="surface-card public-guestbook-item">
+                        <div class="public-guestbook-meta">
+                            <span class="public-guestbook-avatar" aria-hidden="true">{{ (msg.nickname || '?').slice(0, 1) }}</span>
+                            <strong>{{ msg.nickname || t('shell.public.guestbookAnonymous') }}</strong>
+                            <span class="public-recommended">{{ guestbookTypeLabel(msg.type) }}</span>
+                            <time>{{ formatGuestbookTime(msg.createdAt) }}</time>
+                        </div>
+                        <p>{{ msg.content }}</p>
+                        <div v-if="msg.reply" class="public-guestbook-reply">
+                            <strong>{{ t('shell.public.guestbookAdminReply') }}</strong>
+                            <p>{{ msg.reply }}</p>
+                        </div>
+                    </li>
+                </ul>
             </section>
 
             <Motion
@@ -937,13 +1015,18 @@
             >
                 <h2>{{ t('shell.public.ctaTitle') }}</h2>
                 <p>{{ t('shell.public.ctaLine') }}</p>
-                <GlassButton variant="primary" icon="copy" @click="copyLink(firstProfile)">
-                    {{ copyFirstLabel }}
-                </GlassButton>
+                <div class="public-cta-actions">
+                    <GlassButton variant="primary" @click="scrollToFaq">
+                        {{ t('shell.public.howToUse') }}
+                    </GlassButton>
+                    <GlassButton v-if="guestbookEnabled" icon="message" @click="showGuestbook = true">
+                        {{ t('publicProfiles.guestbook') }}
+                    </GlassButton>
+                </div>
             </Motion>
         </template>
 
-        <GuestbookModal :show="showGuestbook" :config="guestbookConfig" @close="showGuestbook = false" />
+        <GuestbookModal :show="showGuestbook" :config="guestbookConfig" @close="showGuestbook = false; fetchGuestbook()" />
     </div>
 </template>
 
@@ -975,7 +1058,7 @@
         }
         /* 只有 1 个订阅组：右侧卡片放大占满，避免左重右空留白 */
         .public-hero-grid.is-single.has-preview {
-            grid-template-columns: minmax(0, 0.85fr) minmax(380px, 1.15fr);
+            grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
         }
         .public-hero-grid.is-single .public-hero-preview {
             padding: var(--card-pad-lg);
@@ -990,7 +1073,7 @@
         background: var(--surface-hover); color: var(--text-2);
     }
     .public-hero-preview {
-        display: flex; gap: var(--gap-grid); align-items: stretch;
+        display: flex; gap: 14px; align-items: stretch; width: 100%; box-sizing: border-box;
         padding: var(--card-pad);
         border: 1px solid var(--border-subtle); border-radius: var(--card-radius);
         background: var(--surface-1); box-shadow: var(--shadow-md);
@@ -1017,13 +1100,31 @@
         margin: 0; flex-shrink: 0; align-self: center;
         display: flex; flex-direction: column; align-items: center; gap: 6px;
     }
-    .public-hero-qr canvas {
+    .public-hero-preview-meta {
+        display: flex; flex-wrap: wrap; gap: 6px 14px;
+        margin: 0; padding: 0; list-style: none;
+        font-size: var(--caption-size); color: var(--text-2);
+        font-variant-numeric: tabular-nums;
+    }
+    .public-hero-preview-meta li { display: inline-flex; align-items: center; gap: 5px; }
+    .public-hero-qr img {
         width: 112px; height: 112px; border-radius: var(--field-radius);
         border: 1px solid var(--border-subtle); background: #fff;
     }
+    .public-hero-qr-empty {
+        width: 112px; height: 112px; border-radius: var(--field-radius);
+        border: 1px dashed var(--border-strong); background: var(--surface-hover);
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 6px; padding: 8px; text-align: center;
+        font-size: var(--micro-size); color: var(--text-2); line-height: 1.4;
+    }
     .public-hero-qr figcaption { font-size: var(--micro-size); color: var(--text-2); font-weight: 600; }
+    @media (max-width: 560px) {
+        .public-hero-preview { flex-direction: column; }
+        .public-hero-qr { align-self: center; }
+    }
     @media (max-width: 480px) {
-        .public-hero-qr canvas { width: 96px; height: 96px; }
+        .public-hero-qr img, .public-hero-qr-empty { width: 96px; height: 96px; }
         .public-hero-preview { padding: var(--card-pad-sm); }
     }
     /* Hero 背景光场：中性渐变慢速流动（只动 transform/opacity）；
@@ -1091,6 +1192,7 @@
     }
     .public-cta h2 { font-size: clamp(22px, 4vw, 30px); margin: 0; color: var(--text-1); }
     .public-cta p { margin: 0 0 var(--gap-grid); color: var(--text-2); font-size: var(--body-size); line-height: 1.6; }
+    .public-cta-actions { display: flex; flex-wrap: wrap; gap: var(--gap-actions); justify-content: center; }
     .public-hero :deep(h1) {
         font-size: clamp(30px, 4.5vw, 44px);
         line-height: 1.08;
@@ -1453,6 +1555,24 @@
     .public-guestbook-text { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
     .public-guestbook-text strong { font-size: var(--body-size); }
     .public-guestbook-text small { color: var(--text-2); font-size: var(--caption-size); }
+
+
+    /* 评论区：底部明确区块，标题+入口+列表/空状态 */
+    .public-guestbook-section { margin-top: var(--gap-section); }
+    .public-guestbook-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--gap-grid); flex-wrap: wrap; }
+    .public-guestbook-head h2 { margin: 0; }
+    .public-guestbook-head p { margin: 4px 0 0; color: var(--text-2); font-size: var(--body-size); }
+    .public-guestbook-section .public-guestbook-entry { margin-top: var(--gap-stack); }
+    .public-guestbook-state { margin-top: var(--gap-stack); padding: var(--card-pad); border-radius: var(--card-radius); display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; color: var(--text-2); }
+    .public-guestbook-state p { margin: 0; }
+    .public-guestbook-list { list-style: none; margin: var(--gap-stack) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--gap-stack); }
+    .public-guestbook-item { padding: var(--card-pad); border-radius: var(--card-radius); }
+    .public-guestbook-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .public-guestbook-meta time { margin-left: auto; color: var(--text-2); font-size: var(--caption-size); font-variant-numeric: tabular-nums; }
+    .public-guestbook-avatar { width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent); font-weight: 700; flex-shrink: 0; }
+    .public-guestbook-item > p { margin: 10px 0 0; color: var(--text-1); font-size: var(--body-size); line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+    .public-guestbook-reply { margin-top: 12px; padding: 12px 14px; border-radius: var(--inner-radius, 16px); background: var(--surface-2); }
+    .public-guestbook-reply p { margin: 4px 0 0; color: var(--text-2); font-size: var(--body-size); line-height: 1.6; white-space: pre-wrap; }
 
     /* Hero 右侧操作卡：复制最高优先级，导入/二维码次级 */
     .public-hero-traffic { font-size: var(--caption-size); color: var(--text-2); font-variant-numeric: tabular-nums; }

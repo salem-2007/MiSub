@@ -111,8 +111,9 @@
     .glass-sheet-panel--wide { width: min(880px, calc(100vw - 2 * var(--page-gutter))); }
     .glass-sheet-panel--right {
         width: min(420px, calc(100vw - 2 * var(--page-gutter)));
-        height: calc(100dvh - 2 * var(--chrome-offset));
-        max-height: none;
+        /* 高度随内容自适应，上限为视口，避免内容少时整屏空白 */
+        height: auto;
+        max-height: calc(100dvh - 2 * var(--chrome-offset));
         margin: var(--chrome-offset) var(--chrome-offset) var(--chrome-offset) auto;
         align-self: center;
     }
@@ -147,9 +148,21 @@
         flex-shrink: 0;
     }
     .glass-sheet-body {
+        flex: 1 1 auto;
+        min-height: 0;
         padding: 8px var(--card-pad) var(--card-pad);
         overflow-y: auto;
         overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+    }
+    @media (max-width: 767px) {
+        /* 移动端全宽底部抽屉（即使调用方传 right） */
+        .glass-sheet-root:has(.glass-sheet-panel--right) { justify-content: center; align-items: flex-end; }
+        .glass-sheet-panel--right {
+            width: calc(100vw - 2 * var(--page-gutter));
+            max-height: min(88dvh, 760px);
+            margin: 0 0 max(env(safe-area-inset-bottom, 0px), var(--chrome-offset));
+        }
     }
     .glass-sheet-foot {
         padding: var(--card-pad-sm) var(--card-pad) calc(var(--card-pad) + env(safe-area-inset-bottom, 0px));

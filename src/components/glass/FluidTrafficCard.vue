@@ -212,8 +212,9 @@
     .fluid-traffic {
         position: relative;
         overflow: hidden;
-        /* 与邻近指标卡完全同几何/材质：同高、同圆角、实底、无阴影 */
-        height: 100%;
+        /* 与邻近指标卡完全同几何/材质：同高、同圆角、实底、无阴影。
+           不用 height:100%：在抽屉等不定高容器里会撑满整屏挤走其余内容；
+           网格等高靠 grid stretch。 */
         min-height: 144px;
         border-radius: var(--card-radius);
         border: 1px solid var(--border-subtle);

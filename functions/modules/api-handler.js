@@ -1186,19 +1186,24 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
     try {
         const storageAdapter = await getStorageAdapter(env);
         const cachedSettings = await SettingsCache.get(env);
-        const [profiles, rawSettings] = await Promise.all([
+        const [profiles, rawSettings, misubs] = await Promise.all([
             typeof storageAdapter.getAllProfiles === 'function'
                 ? storageAdapter.getAllProfiles()
                 : storageAdapter.get(KV_KEY_PROFILES).then((res) => res || []),
             Promise.resolve(cachedSettings || {}).then((res) => res || {}),
+            // 预览聚合（节点数/流量/更新时间）需要订阅源数据；读不到时降级为空
+            (typeof storageAdapter.getAllSubscriptions === 'function'
+                ? storageAdapter.getAllSubscriptions()
+                : storageAdapter.get(KV_KEY_SUBS).then((res) => res || [])
+            ).catch(() => []),
         ]);
         const settings = { ...defaultSettings, ...migrateSettings(rawSettings).settings };
         const publicPageEnabled = settings.enablePublicPage !== false;
         const defaultLocale = settings.defaultLocale || 'zh-CN';
 
         const hero = {
-            title1: settings.heroTitle1 || '发现',
-            title2: settings.heroTitle2 || '优质订阅',
+            title1: settings.heroTitle1 || '你的订阅链接',
+            title2: settings.heroTitle2 || '',
             description:
                 settings.heroDescription ||
                 '浏览并获取由管理员分享的精选订阅组合，一键导入到您的客户端。',
@@ -1273,9 +1278,53 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
             : null;
 
         const guestbook = {
-            enabled: settings.guestbook?.enabled,
+            enabled: settings.guestbook?.enabled !== false,
             requireAudit: settings.guestbook?.requireAudit,
             allowAnonymous: settings.guestbook?.allowAnonymous,
+        };
+
+        // 预览聚合：只下发汇总数字（节点数/流量合计/最近更新），
+        // 不下发上游地址、节点凭据等任何源站信息。
+        const misubById = new Map(
+            (Array.isArray(misubs) ? misubs : []).map((item) => [item?.id, item])
+        );
+        const aggregatePreview = (profile) => {
+            let nodeCount = 0;
+            let hasNodeCount = false;
+            let used = 0;
+            let total = 0;
+            let latest = new Date(profile.updatedAt || 0).getTime() || 0;
+            for (const id of profile.subscriptions || []) {
+                const sub = misubById.get(id);
+                if (!sub || sub.enabled === false) continue;
+                if (Number.isFinite(Number(sub.nodeCount))) {
+                    nodeCount += Number(sub.nodeCount) || 0;
+                    hasNodeCount = true;
+                }
+                const info = sub.userInfo || sub.traffic || {};
+                const subTotal = Number(info.total || 0);
+                if (subTotal > 0) {
+                    total += subTotal;
+                    used += Number(
+                        info.used ?? Number(info.upload || 0) + Number(info.download || 0)
+                    ) || 0;
+                }
+                const time = new Date(sub.lastUpdate || sub.updatedAt || 0).getTime();
+                if (Number.isFinite(time) && time > latest) latest = time;
+            }
+            const manualCount = (profile.manualNodes || []).filter((id) => {
+                const node = misubById.get(id);
+                return !node || node.enabled !== false;
+            }).length;
+            if (manualCount > 0) {
+                nodeCount += manualCount;
+                hasNodeCount = true;
+            }
+            return {
+                nodeCount: hasNodeCount ? nodeCount : null,
+                traffic: total > 0 ? { used, total } : null,
+                updatedAt: latest ? new Date(latest).toISOString() : profile.updatedAt || null,
+            };
         };
 
         const publicProfiles = profiles
@@ -1286,9 +1335,9 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
                 name: profile.name,
                 description: profile.description || '',
                 customId: profile.customId,
-                updatedAt: profile.updatedAt,
                 subscriptionCount: (profile.subscriptions || []).length,
                 manualNodeCount: (profile.manualNodes || []).length,
+                ...aggregatePreview(profile),
                 ...buildProfileLinks(profile),
             }));
 

@@ -157,6 +157,10 @@
         if (traffic === 'low') return 'low-traffic';
         return 'enabled';
     }
+    function statusText(item) {
+        const map = { enabled: '已启用', disabled: '已停用', error: '异常', expired: '已过期', alert: '需注意', 'low-traffic': '流量偏低', unknown: '未知' };
+        return locale.value === 'en-US' ? statusOf(item) : (map[statusOf(item)] || statusOf(item));
+    }
     // 预警徽标只用于机场订阅（手动节点无流量/到期，不标未知）
     function warnBadgeText(item) {
         if (tab.value !== 'subscriptions') return '';
@@ -206,7 +210,7 @@
 
     function openInspector(item) {
         inspectorId.value = item.id;
-        drawerSide.value = window.innerWidth < 640 ? 'bottom' : 'right';
+        drawerSide.value = window.innerWidth < 768 ? 'bottom' : 'right';
         showFullUrl.value = false;
         drawerOpen.value = true;
     }
@@ -679,6 +683,26 @@
 
         <GlassSheet :show="drawerOpen && Boolean(inspector)" :side="drawerSide" :title="inspector?.name || ''" @update:show="$event ? (drawerOpen = true) : closeDrawer()">
             <template v-if="inspector">
+                <div class="sources-drawer-head">
+                    <span class="sources-drawer-status">
+                        <span class="sources-drawer-dot" :class="{ 'is-on': inspector.enabled }"></span>
+                        {{ statusText(inspector) }}
+                        <template v-if="tab === 'subscriptions'"> · {{ inspector.nodeCount || 0 }} {{ t('shell.core.detailNodes') }}</template>
+                        <template v-else-if="protocolOf(inspector)"> · {{ protocolOf(inspector) }}</template>
+                    </span>
+                    <span class="sources-drawer-toggle">
+                        {{ inspector.enabled ? t('shell.core.disable') : t('shell.core.enable') }}
+                        <button
+                            type="button"
+                            role="switch"
+                            class="source-switch"
+                            :class="{ 'is-on': inspector.enabled }"
+                            :aria-checked="Boolean(inspector.enabled)"
+                            :aria-label="inspector.name || inspector.id"
+                            @click="toggleEnabled(inspector)"
+                        ><span></span></button>
+                    </span>
+                </div>
                 <!-- 手动节点：完整检测详情（脱敏地址 / 入口出口 IP / 风险依据 / 历史），未检测占位 -->
                 <ManualNodeDetail
                     v-if="tab === 'nodes'"
@@ -698,7 +722,7 @@
                     :total="Number(inspector.userInfo?.total || 0)"
                 />
                 <dl class="sources-detail">
-                    <div><dt>{{ t('shell.core.detailStatus') }}</dt><dd>{{ statusOf(inspector) }}</dd></div>
+                    <div><dt>{{ t('shell.core.detailStatus') }}</dt><dd>{{ statusText(inspector) }}</dd></div>
                     <div v-if="tab === 'subscriptions'"><dt>{{ t('warn.detailLevel') }}</dt><dd :class="`source-card-meta--${warnOf(inspector).level}`">{{ warnLevelText(inspector) }}</dd></div>
                     <div v-if="tab === 'subscriptions'"><dt>{{ t('warn.refreshState') }}</dt><dd>{{ refreshStateText(inspector) }}</dd></div>
                     <div v-if="tab === 'subscriptions'"><dt>{{ t('warn.lastRefreshResult') }}</dt><dd>{{ lastRefreshText(inspector) }}</dd></div>
@@ -716,7 +740,6 @@
                 <p v-if="inspector.lastError" class="field-error">{{ inspector.lastError }}</p>
                 <div class="sources-inspector-actions">
                     <GlassButton icon="sliders" @click="editOne(inspector)">{{ t('shell.core.edit') }}</GlassButton>
-                    <GlassButton @click="toggleEnabled(inspector)">{{ inspector.enabled ? t('shell.core.disable') : t('shell.core.enable') }}</GlassButton>
                     <GlassButton v-if="tab === 'subscriptions'" icon="refresh" @click="subsApi.handleUpdateNodeCount(inspector.id)">{{ t('shell.core.refreshNow') }}</GlassButton>
                     <GlassButton v-else icon="refresh" @click="nodesApi.pingNodeId(inspector.id)">{{ t('shell.core.pingNow') }}</GlassButton>
                     <GlassButton v-if="tab === 'subscriptions'" icon="eye" @click="showPreview = true">{{ t('shell.core.previewNodes') }}</GlassButton>
@@ -814,14 +837,22 @@
     .source-warn-badge--unknown { color: var(--text-3); background: var(--surface-hover); }
     .sources-url-toggle { border: 0; background: transparent; padding: 2px 4px; color: var(--accent); font: inherit; font-size: var(--caption-size); font-weight: 650; cursor: pointer; }
     .source-warn-badge--drawer { display: inline-block; margin: 0 0 12px; }
-    .sources-fluid { margin: var(--gap-grid) 0 var(--gap-stack); }
+    /* 抽屉内流量卡固定高度：组件默认 height:100%（概览网格等高用），
+       在抽屉里会撑满整屏把详情/操作挤到折叠线以下（线上移动端大片空白根源） */
+    .sources-fluid { margin: 0 0 var(--gap-stack); height: 144px; flex: none; }
+    .sources-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: var(--gap-stack); margin-bottom: var(--gap-stack); }
+    .sources-drawer-status { display: inline-flex; align-items: center; gap: 8px; font-size: var(--body-size); font-weight: 650; color: var(--text-1); }
+    .sources-drawer-dot { width: 9px; height: 9px; border-radius: var(--radius-pill); background: var(--text-3); flex-shrink: 0; }
+    .sources-drawer-dot.is-on { background: var(--success); }
+    .sources-drawer-toggle { display: inline-flex; align-items: center; gap: 10px; font-size: var(--caption-size); color: var(--text-2); }
     .sources-empty { color: var(--text-3); font-size: var(--body-size); padding: 28px var(--control-pad-x); margin: 0; text-align: center; line-height: 1.6; }
-    .sources-detail { display: flex; flex-direction: column; gap: 10px; margin: 0 0 16px; }
+    .sources-detail { display: flex; flex-direction: column; gap: 12px; margin: 0 0 16px; padding: var(--card-pad); border-radius: var(--card-radius); border: 1px solid var(--border-subtle); background: var(--surface-1); }
     .sources-detail > div { display: flex; justify-content: space-between; gap: var(--gap-stack); font-size: var(--caption-size); }
     .sources-detail dt { color: var(--text-3); flex-shrink: 0; }
     .sources-detail dd { margin: 0; color: var(--text-1); text-align: right; overflow-wrap: anywhere; min-width: 0; }
     .sources-detail-url dd { font-family: var(--font-mono); font-size: 11px; }
-    .sources-inspector-actions { display: flex; flex-wrap: wrap; gap: var(--gap-actions); }
+    .sources-inspector-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap-actions); }
+    .sources-inspector-actions > * { width: 100%; justify-content: center; }
     .sources-airport { margin-top: var(--card-pad); padding-top: var(--gap-stack); border-top: 1px solid var(--border-subtle); }
     .sources-airport h3 { font-size: var(--body-size); margin: 0; color: var(--text-1); }
     .sources-airport-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
