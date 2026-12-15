@@ -3,6 +3,8 @@
  * Includes constants, KV keys, and default settings for the worker.
  */
 
+import { DEFAULT_NODE_INSPECTION_SETTINGS } from './inspection/inspection-settings.js';
+
 // KV storage keys
 export const KV_KEY_SUBS = 'misub_subscriptions_v1';
 export const KV_KEY_PROFILES = 'misub_profiles_v1';
@@ -185,6 +187,9 @@ export const DEFAULT_SETTINGS = {
             },
         ],
     },
+    // 节点检测/黑名单设置（增量字段，旧设置缺失时由 settings-schema 补默认值；
+    // 密钥字段只存服务端、回前端脱敏，见 modules/inspection/inspection-settings.js）
+    nodeInspection: DEFAULT_NODE_INSPECTION_SETTINGS,
     // 订阅转换设置
     subconverter: {
         engineMode: 'builtin',

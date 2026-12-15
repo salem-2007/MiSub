@@ -33,6 +33,12 @@
         answer: 0,
     });
 
+    const typeOptions = [
+        { value: 'general', labelKey: 'guestbook.typeGeneral' },
+        { value: 'feature', labelKey: 'guestbook.typeFeature' },
+        { value: 'bug', labelKey: 'guestbook.typeBug' },
+    ];
+
     const submitting = ref(false);
     const showSuccess = ref(false);
     const errorMsg = ref('');
@@ -161,14 +167,20 @@
                         class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300"
                         >{{ t('guestbook.feedbackType') }}</label
                     >
-                    <select
-                        v-model="form.type"
-                        class="block w-full misub-radius-md border-gray-300 dark:border-gray-600 shadow-sm focus:border-indigo-500 focus-visible:ring-indigo-500 bg-white dark:bg-gray-700 dark:text-white py-2 px-3 text-sm"
-                    >
-                        <option value="general">💬 {{ t('guestbook.typeGeneral') }}</option>
-                        <option value="feature">✨ {{ t('guestbook.typeFeature') }}</option>
-                        <option value="bug">🐛 {{ t('guestbook.typeBug') }}</option>
-                    </select>
+                    <div class="guestbook-segmented" role="radiogroup" :aria-label="t('guestbook.feedbackType')">
+                        <button
+                            v-for="option in typeOptions"
+                            :key="option.value"
+                            type="button"
+                            role="radio"
+                            class="guestbook-segment"
+                            :class="{ 'is-active': form.type === option.value }"
+                            :aria-checked="form.type === option.value"
+                            @click="form.type = option.value"
+                        >
+                            {{ t(option.labelKey) }}
+                        </button>
+                    </div>
                 </div>
 
                 <div>
@@ -304,5 +316,29 @@
     .custom-scrollbar::-webkit-scrollbar-thumb {
         background-color: color-mix(in srgb, var(--color-gray-400) 50%, transparent);
         border-radius: 3px;
+    }
+
+    /* 留言类型分段按钮：44px 热区，简洁色 */
+    .guestbook-segmented {
+        display: flex; gap: 4px; padding: 4px;
+        border: 1px solid var(--border-standard); border-radius: var(--radius-pill);
+        background: var(--surface-2);
+    }
+    .guestbook-segment {
+        flex: 1; min-height: 44px; padding: 8px 10px; cursor: pointer;
+        border: 0; border-radius: var(--radius-pill); background: transparent;
+        color: var(--text-2); font-size: var(--body-size); font-weight: 600;
+        transition: background-color var(--duration-fast) var(--ease-out),
+            color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .guestbook-segment:active { transform: scale(0.97); }
+    .guestbook-segment.is-active { background: var(--btn-primary-bg); color: var(--btn-primary-text); }
+    .guestbook-segment:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+    @media (hover: hover) and (pointer: fine) {
+        .guestbook-segment:not(.is-active):hover { background: var(--surface-hover); color: var(--text-1); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .guestbook-segment { transition: none; }
+        .guestbook-segment:active { transform: none; }
     }
 </style>

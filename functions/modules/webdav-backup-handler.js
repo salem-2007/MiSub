@@ -17,6 +17,7 @@ import {
     readJsonWithLimit,
 } from './utils.js';
 import { migrateSettings, migrateCollectionItems } from './security/settings-schema.js';
+import { redactNodeInspectionSettings } from './inspection/inspection-settings.js';
 import { readResponseArrayBufferWithLimit } from './security-utils.js';
 
 export const BACKUP_TYPE = 'misub-backup';
@@ -46,6 +47,7 @@ export const BACKUP_PROTECTED_SETTINGS_FIELDS = [
     'ChatID',
     'telegramAdminChatIds',
     'aiOps',
+    'nodeInspection',
     'telegram_push_config',
 ];
 const BACKUP_FILENAME_PREFIX = 'misub-backup-';
@@ -101,6 +103,10 @@ function sanitizeRuntimeSecrets(settings = {}) {
     delete sanitized.lastBackupFile;
     // AI 运维 key 与 TG 推送凭据不进备份
     if (sanitized.aiOps) sanitized.aiOps = { ...sanitized.aiOps, apiKey: '' };
+    // 节点检测密钥（IP 情报/真实检测服务）不进备份
+    if (sanitized.nodeInspection) {
+        sanitized.nodeInspection = redactNodeInspectionSettings(sanitized.nodeInspection);
+    }
     if (sanitized.githubOAuth)
         sanitized.githubOAuth = { ...sanitized.githubOAuth, clientSecret: '' };
     if (sanitized.telegram_push_config) {

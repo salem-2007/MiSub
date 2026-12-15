@@ -158,18 +158,7 @@
                             <GlassIcon :name="item.icon" :size="20" />
                             <span v-if="!sidebarCollapsed">{{ t(item.labelKey) }}</span>
                         </RouterLink>
-                        <template v-if="item.children && !sidebarCollapsed">
-                            <RouterLink
-                                v-for="child in item.children"
-                                :key="child.id"
-                                :to="child.path"
-                                class="admin-nav-item admin-nav-item--child"
-                                :class="{ 'admin-nav-item--active': isNavItemActive(child, route) }"
-                            >
-                                <GlassIcon :name="child.icon" :size="17" />
-                                <span>{{ t(child.labelKey) }}</span>
-                            </RouterLink>
-                        </template>
+                        <!-- 子项（如机场订阅/手动节点）不在侧栏重复渲染：切换在订阅源页顶部 -->
                     </template>
                 </template>
             </nav>
@@ -619,15 +608,6 @@
             background: var(--surface-active);
             color: var(--text-1);
             font-weight: 650;
-        }
-        .admin-nav-item--child {
-            margin-left: 22px;
-            min-height: 40px;
-            font-size: var(--caption-size);
-            color: var(--text-3);
-        }
-        .admin-nav-item--child.admin-nav-item--active {
-            color: var(--text-1);
         }
         .admin-shell--collapsed .admin-nav-item {
             justify-content: center;

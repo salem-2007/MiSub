@@ -15,6 +15,7 @@ import {
     setAdminPasswordHash,
 } from './security/password.js';
 import { redactSensitiveObject } from './security-utils.js';
+import { normalizeNodeInspectionSettings } from './inspection/inspection-settings.js';
 
 /**
  * 计算数据的简单哈希值，用于检测变更
@@ -526,6 +527,7 @@ export async function getCallbackToken(env) {
  */
 export function migrateConfigSettings(config) {
     const migratedConfig = { ...config };
+    migratedConfig.nodeInspection = normalizeNodeInspectionSettings(config?.nodeInspection);
 
     // [Fix] 强制转换为布尔值，防止 KV 中存储了字符串"false"导致判断错误
     const toBoolean = (val) => {

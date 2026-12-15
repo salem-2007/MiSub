@@ -26,7 +26,7 @@ export function configureAuthGuard(resolver) {
     authContextResolver = typeof resolver === 'function' ? resolver : authContextResolver;
 }
 
-const SETTINGS_SECTION_IDS = 'basic|security|transform|notify|cron|public|ai|advanced';
+const SETTINGS_SECTION_IDS = 'basic|security|transform|inspection|notify|cron|public|ai|advanced';
 
 const routes = [
     {

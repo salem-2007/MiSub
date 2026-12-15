@@ -388,6 +388,14 @@ export async function handleApiRequest(request, env, context = null) {
         return await handleTelegramOpsSetWebhook(request, env);
     }
 
+    // 节点检测/黑名单管理（需登录；检测接口内部另有限速与批量上限）
+    if (path.startsWith('/node-inspection')) {
+        const { handleNodeInspectionRequest } = await import(
+            './inspection/inspection-handler.js'
+        );
+        return await handleNodeInspectionRequest(request, env, context, path);
+    }
+
     // Auth-only route for client management (POST, DELETE, etc.)
     if (path.startsWith('/clients')) {
         return await handleClientRequest(request, env);

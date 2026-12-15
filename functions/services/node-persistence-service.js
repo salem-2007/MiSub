@@ -266,6 +266,33 @@ export async function refreshSubscriptionSnapshot(env, sub = {}, { reason = 'acc
             if (isSuspiciousNodeCountDrop(previousCount, nodes.length)) {
                 throw new Error(`节点数骤降保护：${previousCount} -> ${nodes.length}`);
             }
+            // 刷新同步：与旧快照对比生成摘要（黑名单继续排除、策略 B 候选、
+            // 策略 C 失效候选）；快照本身保留完整节点，恢复黑名单后无需等刷新。
+            let refreshSummary = null;
+            try {
+                const { loadInspectionContext, syncRefreshForSource } = await import(
+                    '../modules/inspection/inspection-service.js'
+                );
+                const ctx = await loadInspectionContext(env);
+                let previousNodes = [];
+                try {
+                    const parsedPrev = JSON.parse(existing?.nodes_json || '[]');
+                    if (Array.isArray(parsedPrev)) previousNodes = parsedPrev;
+                } catch {
+                    previousNodes = [];
+                }
+                refreshSummary = await syncRefreshForSource(ctx, {
+                    subscription: sub,
+                    currentNodes: nodes,
+                    previousNodes,
+                    fetchOk: true,
+                });
+            } catch (syncError) {
+                console.warn(
+                    '[NodeInspection] snapshot refresh sync skipped:',
+                    syncError?.message || syncError
+                );
+            }
             const now = new Date().toISOString();
             await store.putSnapshot({
                 subscriptionId: sub.id,
@@ -286,6 +313,7 @@ export async function refreshSubscriptionSnapshot(env, sub = {}, { reason = 'acc
                 nodeCount: nodes.length,
                 userInfo,
                 reason,
+                refreshSummary,
             };
         } catch (error) {
             // 失败只更新元数据：已有节点（内联或分片）原样保留，
@@ -311,6 +339,20 @@ export async function refreshSubscriptionSnapshot(env, sub = {}, { reason = 'acc
                     lastAttemptAt: attemptAt,
                     lastError,
                 });
+            }
+            // 刷新失败：只记 guard 摘要，绝不清理黑名单/基线
+            try {
+                const { loadInspectionContext, syncRefreshForSource } = await import(
+                    '../modules/inspection/inspection-service.js'
+                );
+                const ctx = await loadInspectionContext(env);
+                await syncRefreshForSource(ctx, {
+                    subscription: sub,
+                    currentNodes: [],
+                    fetchOk: false,
+                });
+            } catch {
+                /* 摘要失败不影响刷新结果 */
             }
             return { success: false, subscriptionId: sub.id, error: lastError, reason };
         }

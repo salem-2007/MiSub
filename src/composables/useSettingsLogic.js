@@ -5,6 +5,10 @@ import { fetchSettings, saveSettings, resetSettings } from '../lib/api.js';
 import { useBackupLogic } from './useBackupLogic.js';
 import { t, setLocale } from '../i18n/index.js';
 import { confirmAction } from './useConfirm.js';
+import {
+    normalizeNodeInspectionSettings,
+    serializeNodeInspectionSettings,
+} from '../utils/node-inspection.js';
 
 function normalizeExternalApiConfig(value) {
     const defaults = DEFAULT_SETTINGS.externalApi;
@@ -36,6 +40,8 @@ function normalizeSettingsObject(source = {}) {
     );
     aiOps.apiKey = '';
     merged.aiOps = aiOps;
+    // 节点检测：补齐默认值（旧设置无此字段），密钥脱敏值为空 + has* 标记保留
+    merged.nodeInspection = normalizeNodeInspectionSettings(source.nodeInspection);
     merged.telegramAdminChatIds = Array.isArray(source.telegramAdminChatIds)
         ? source.telegramAdminChatIds
         : [];
@@ -177,6 +183,10 @@ export function useSettingsLogic() {
                 delete settingsToSave.aiOps.apiKeyConfigured;
                 delete settingsToSave.aiOps.hasApiKey;
             }
+            // 节点检测保存：剥 has* 标记，密钥空串 = 不修改（后端合并）
+            settingsToSave.nodeInspection = serializeNodeInspectionSettings(
+                settingsToSave.nodeInspection
+            );
             delete settingsToSave.prefixConfig;
             delete settingsToSave.prependSubName;
             delete settingsToSave.nodeTransform;

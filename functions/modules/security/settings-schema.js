@@ -5,6 +5,8 @@
  * - 只新增字段，不改旧字段语义；新字段旧版代码直接忽略（回滚安全）。
  */
 
+import { normalizeNodeInspectionSettings } from '../inspection/inspection-settings.js';
+
 export const SETTINGS_SCHEMA_VERSION = 1;
 export const COLLECTION_ITEM_SCHEMA_VERSION = 1;
 
@@ -87,6 +89,8 @@ export function migrateSettings(input) {
         allowedUsers:
             typeof githubOAuth.allowedUsers === 'string' ? githubOAuth.allowedUsers : '',
     };
+    // 节点检测设置（增量字段）：深合并默认值 + 校验，旧数据无此字段时补齐
+    settings.nodeInspection = normalizeNodeInspectionSettings(settings.nodeInspection);
     return { settings, migrated, fromVersion };
 }
 

@@ -160,6 +160,12 @@ export function splitNodesIntoChunks(nodes, maxBytes = SNAPSHOT_CHUNK_BYTES, max
  * 后者才告警。与 D1_MIGRATION_KEYS 保持一致。
  */
 const D1_KNOWN_SETTINGS_KEYS = new Set([
+    // 节点检测/黑名单增量键（见 modules/inspection/inspection-store.js）
+    'misub_node_blacklist_v1',
+    'misub_node_inspection_v1',
+    'misub_node_refresh_history_v1',
+    'misub_inspection_tasks_v1',
+    'misub_node_refresh_state_v1',
     'misub_dns_templates_v1',
     'misub_rule_templates_v1',
     'misub_clients_v1',
@@ -777,6 +783,12 @@ class D1StorageAdapter {
             if (String(key).startsWith('node_cache_')) {
                 return { table: 'settings', queryField: 'key', queryValue: key };
             }
+            if (
+                String(key).startsWith('misub_ip_intel_cache_v1:') ||
+                String(key).startsWith('misub_inspection_cache_v1:')
+            ) {
+                return { table: 'settings', queryField: 'key', queryValue: key };
+            }
             // 这些业务键本来就以 settings 表为家（KV→D1 迁移会主动写它们），
             // 不该走下面那条「未知格式」告警，否则真正的异常 key 会被噪声淹掉。
             if (D1_KNOWN_SETTINGS_KEYS.has(String(key))) {
@@ -1260,6 +1272,11 @@ export class StorageFactory {
 const D1_MIGRATION_KEYS = [
     DATA_KEYS.SUBSCRIPTIONS,
     DATA_KEYS.PROFILES,
+    'misub_node_blacklist_v1',
+    'misub_node_inspection_v1',
+    'misub_node_refresh_history_v1',
+    'misub_inspection_tasks_v1',
+    'misub_node_refresh_state_v1',
     'misub_dns_templates_v1',
     'misub_rule_templates_v1',
     'misub_clients_v1',

@@ -56,6 +56,7 @@ export const SETTINGS_SECTIONS = [
     { id: 'basic', labelKey: 'shell.settingsSections.basic', icon: 'settings' },
     { id: 'public', labelKey: 'shell.settingsSections.public', icon: 'globe' },
     { id: 'transform', labelKey: 'shell.settingsSections.transform', icon: 'sliders' },
+    { id: 'inspection', labelKey: 'shell.settingsSections.inspection', icon: 'shield' },
     { id: 'security', labelKey: 'shell.settingsSections.security', icon: 'shield' },
     { id: 'notify', labelKey: 'shell.settingsSections.notify', icon: 'bell' },
     { id: 'ai', labelKey: 'shell.settingsSections.ai', icon: 'command' },

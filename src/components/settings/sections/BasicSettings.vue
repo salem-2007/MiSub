@@ -1,5 +1,6 @@
 <script setup>
     import SectionHeader from '../SectionHeader.vue';
+    import WarnThresholdSettings from './WarnThresholdSettings.vue';
     const props = defineProps({
         settings: {
             type: Object,
@@ -595,6 +596,8 @@
                 </div>
             </div>
         </div>
+        <!-- 流量与到期预警阈值 -->
+        <WarnThresholdSettings :settings="settings" />
     </div>
 </template>
 

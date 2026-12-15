@@ -58,6 +58,10 @@ import {
     getDefaultTokenStatus,
 } from './security/settings-schema.js';
 import { resolveGithubOAuthConfig } from './security/github-oauth.js';
+import {
+    mergeNodeInspectionSettings,
+    redactNodeInspectionSettings,
+} from './inspection/inspection-settings.js';
 
 const PROFILE_DOWNLOAD_COUNT_PREFIX = 'misub_profile_download_count_';
 
@@ -724,6 +728,10 @@ function redactSettingsForResponse(settings = {}) {
                   hasApiKey: Boolean(String(settings.aiOps.apiKey || '').trim()),
               }
             : settings.aiOps,
+        // 节点检测密钥（IP 情报/真实检测服务）不回显前端
+        nodeInspection: settings.nodeInspection
+            ? redactNodeInspectionSettings(settings.nodeInspection)
+            : settings.nodeInspection,
         // GitHub OAuth Secret 不回显前端；hasClientSecret 供设置页显示状态
         githubOAuth: settings.githubOAuth
             ? {
@@ -937,8 +945,27 @@ export async function handleSettingsSave(request, env, context = null) {
             delete newSettings.githubOAuth.hasClientSecret;
         }
 
+        if (
+            newSettings.nodeInspection !== undefined &&
+            (!newSettings.nodeInspection ||
+                typeof newSettings.nodeInspection !== 'object' ||
+                Array.isArray(newSettings.nodeInspection))
+        ) {
+            return createJsonResponse(
+                { success: false, message: 'nodeInspection 必须是对象' },
+                400
+            );
+        }
+
         const storageAdapter = await getStorageAdapter(env);
         const oldSettings = (await storageAdapter.get(KV_KEY_SETTINGS)) || {};
+        // nodeInspection 密钥置空/缺失表示不修改；深合并默认值并校验枚举/范围
+        if (newSettings.nodeInspection !== undefined) {
+            newSettings.nodeInspection = mergeNodeInspectionSettings(
+                newSettings.nodeInspection,
+                oldSettings.nodeInspection
+            );
+        }
         // aiOps.apiKey 置空/缺失表示不修改（沿用 webdav 密码模式）
         if (newSettings.aiOps && oldSettings.aiOps) {
             const incomingKey = newSettings.aiOps.apiKey;

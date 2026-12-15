@@ -17,6 +17,7 @@
     import CronCard from '../components/settings/sections/ServiceSettings/CronCard.vue';
     import SecuritySettings from '../components/settings/sections/SecuritySettings.vue';
     import AiSettings from '../components/settings/sections/AiSettings.vue';
+    import NodeInspectionSettings from '../components/settings/sections/NodeInspectionSettings.vue';
     import { useSettingsLogic } from '../composables/useSettingsLogic.js';
     import { useThemeStore, BACKGROUND_PRESETS } from '../stores/theme.js';
     import { SETTINGS_SECTIONS } from '../router/navigation.js';
@@ -239,6 +240,11 @@
                         </section>
                         <CronCard :settings="settings" />
                     </div>
+
+                    <NodeInspectionSettings
+                        v-else-if="section === 'inspection'"
+                        :settings="settings"
+                    />
 
                     <AiSettings v-else-if="section === 'ai'" :settings="settings" />
 

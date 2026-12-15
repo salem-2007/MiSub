@@ -12,6 +12,13 @@
     import { copyTextToClipboard } from '../utils/clipboard.js';
     import { parseCustomPageSource } from '../utils/custom-page-source.js';
     import { formatBytes } from '../lib/utils.js';
+    import {
+        PLATFORM_LABELS,
+        availablePlatforms,
+        countClients,
+        detectPlatform,
+        filterClients,
+    } from '../utils/platform.js';
 
     /**
      * 公开页（推翻重做，简洁色 Liquid Glass）。
@@ -63,9 +70,18 @@
     const qrExpanded = ref(new Set());
     const qrCanvases = ref({});
     const showGuestbook = ref(false);
+    // 客户端平台筛选：按 UA 识别当前平台，默认只展示该平台前 4 个
+    const detectedPlatform = ref(null);
+    const platformFilter = ref('all');
+    const clientsExpanded = ref(false);
+    // 复制反馈：按钮/卡片内联状态 + 三步提示推进（成功后第一步完成、第二步高亮）
+    const copyFeedback = ref(null); // { id, status: 'success' | 'error' }
+    const copyStepState = ref('idle'); // idle | copied | error
+    let copyFeedbackTimer = null;
+    const heroQrExpanded = ref(false);
 
     const CLIENTS = [
-        { id: 'default', label: 'Adaptive' },
+        { id: 'default', labelKey: 'shell.public.adaptive' },
         { id: 'clash', label: 'Clash' },
         { id: 'singbox', label: 'Sing-Box' },
         { id: 'surge', label: 'Surge' },
@@ -96,14 +112,160 @@
     const totalNodes = computed(() =>
         profiles.value.reduce((sum, p) => sum + (Number(p.nodeCount) || 0), 0)
     );
+    // 更新状态只在 Hero 左栏 chips 展示一处（所有订阅组里最近的一次）
+    const latestUpdatedLabel = computed(() => {
+        let latest = 0;
+        for (const profile of profiles.value) {
+            const time = new Date(profile.updatedAt || profile.lastUpdate || profile.updated_at || 0).getTime();
+            if (Number.isFinite(time) && time > latest) latest = time;
+        }
+        if (!latest) return '';
+        return t('shell.public.publicLatestUpdated', {
+            time: new Date(latest).toLocaleString(locale.value === 'en-US' ? 'en-US' : 'zh-CN', {
+                month: 'numeric',
+                day: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+            }),
+        });
+    });
     const copyFirstLabel = computed(() =>
         firstProfile.value?.name
             ? t('shell.public.copyNamed', { name: firstProfile.value.name })
             : t('shell.public.copyFirst')
     );
+    // Hero 右侧预览卡：只露链接域名，完整链接（含 token）不进 DOM 文本
+    const heroLinkHost = computed(() => {
+        const link = firstProfile.value ? baseLink(firstProfile.value) : '';
+        try {
+            return link ? new URL(link).host : '';
+        } catch {
+            return '';
+        }
+    });
+    const heroQrCanvas = ref(null);
+    watch(
+        () => [firstProfile.value?.id, heroQrCanvas.value, heroQrExpanded.value],
+        async () => {
+            const profile = firstProfile.value;
+            const canvas = heroQrCanvas.value;
+            if (!profile || !canvas || !baseLink(profile)) return;
+            try {
+                await QRCode.toCanvas(canvas, baseLink(profile), {
+                    width: heroQrExpanded.value ? 196 : 112,
+                    margin: 1,
+                    color: { dark: '#101014', light: '#ffffff' },
+                });
+            } catch {
+                /* 预览二维码失败不打扰访客，卡片内仍可复制 */
+            }
+        },
+        { flush: 'post' }
+    );
     function scrollToFaq() {
         document.getElementById('public-faq')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
+    const clientPlatforms = computed(() => availablePlatforms(clients.value));
+    // iOS 主要客户端固定保留这四个（在架时优先展示，顺序即此）
+    const IOS_PRIMARY_CLIENT_IDS = ['shadowrocket', 'hiddify', 'stash', 'loon'];
+    const visibleClients = computed(() => {
+        const list = filterClients(
+            clients.value,
+            platformFilter.value,
+            detectedPlatform.value,
+            true
+        );
+        if (platformFilter.value !== 'ios') {
+            return clientsExpanded.value ? list : list.slice(0, 4);
+        }
+        const primary = IOS_PRIMARY_CLIENT_IDS.map((id) =>
+            list.find(
+                (c) =>
+                    c.id === id ||
+                    String(c.name || '').toLowerCase().replace(/[\s-]/g, '') === id
+            )
+        ).filter(Boolean);
+        const rest = list.filter((c) => !primary.includes(c));
+        const ordered = [...primary, ...rest];
+        return clientsExpanded.value ? ordered : ordered.slice(0, 4);
+    });
+    const filteredClientCount = computed(() => countClients(clients.value, platformFilter.value));
+    function selectPlatform(platform) {
+        platformFilter.value = platform;
+        clientsExpanded.value = false;
+    }
+    function showOtherPlatforms() {
+        platformFilter.value = 'all';
+        clientsExpanded.value = true;
+    }
+    /*
+     * 推荐只标真正推荐的 1-2 个：按当前查看的平台（筛选平台优先，
+     * 否则识别到的当前平台）从精选名单里取在架的前两个；
+     * 平台标签只提示「当前平台」，不再整类标推荐。
+     */
+    const RECOMMENDED_BY_PLATFORM = {
+        ios: ['shadowrocket', 'loon'],
+        android: ['v2rayng', 'flclash'],
+        windows: ['clash-verge-rev', 'v2rayn'],
+        macos: ['clash-verge-rev', 'clash-party'],
+        linux: ['clash-verge-rev', 'flclash'],
+        HarmonyOS: ['clashmi', 'karing'],
+    };
+    const recommendedClientIds = computed(() => {
+        const platform =
+            platformFilter.value !== 'all' ? platformFilter.value : detectedPlatform.value;
+        const pool = platform
+            ? clients.value.filter((c) => (c.platforms || []).includes(platform))
+            : clients.value;
+        const preferred = (platform && RECOMMENDED_BY_PLATFORM[platform]) || [
+            'clash-verge-rev',
+            'shadowrocket',
+        ];
+        const picked = [];
+        for (const id of preferred) {
+            const hit = pool.find(
+                (c) => c.id === id || String(c.name || '').toLowerCase().replace(/[\s-]/g, '') === id.replace(/-/g, '')
+            );
+            if (hit && !picked.includes(hit)) picked.push(hit);
+            if (picked.length >= 2) break;
+        }
+        // 精选名单都不在架时，退而标当前列表前两个，仍不超过 2 个
+        if (picked.length === 0) picked.push(...pool.slice(0, 2));
+        return new Set(picked.map((c) => c.id || c.name));
+    });
+    const clientsShowingLabel = computed(() => {
+        const shown = visibleClients.value.length;
+        const count = filteredClientCount.value;
+        if (platformFilter.value === 'all') {
+            return t('shell.public.publicClientsShowingAll', { shown, count });
+        }
+        return t('shell.public.publicClientsShowingPlatform', {
+            platform: PLATFORM_LABELS[platformFilter.value] || platformFilter.value,
+            shown,
+            count,
+        });
+    });
+    const clientsExpandLabel = computed(() => {
+        const count = filteredClientCount.value;
+        const hidden = count - visibleClients.value.length;
+        if (clientsExpanded.value) {
+            return t('shell.public.publicCollapseClients', { count: Math.min(4, count) });
+        }
+        if (platformFilter.value === 'all') {
+            return t('shell.public.publicExpandAllClients', { count, hidden });
+        }
+        return t('shell.public.publicExpandPlatformClients', {
+            platform: PLATFORM_LABELS[platformFilter.value] || platformFilter.value,
+            hidden,
+            count,
+        });
+    });
+    const hasOtherPlatformClients = computed(
+        () =>
+            detectedPlatform.value &&
+            platformFilter.value === detectedPlatform.value &&
+            clients.value.some((c) => !(c.platforms || []).includes(detectedPlatform.value))
+    );
     const filteredProfiles = computed(() => {
         const q = search.value.trim().toLowerCase();
         if (!q) return profiles.value;
@@ -127,7 +289,20 @@
     async function copyLink(profile) {
         const link = linkFor(profile);
         const ok = link ? await copyTextToClipboard(link) : false;
-        showToast(ok ? t('shell.public.copied') : t('shell.public.copyFailed'), ok ? 'success' : 'error');
+        copyFeedback.value = { id: profile.id, status: ok ? 'success' : 'error' };
+        copyStepState.value = ok ? 'copied' : 'error';
+        clearTimeout(copyFeedbackTimer);
+        // 按钮上的「已复制」几秒后恢复，三步提示的完成状态保留
+        copyFeedbackTimer = setTimeout(() => {
+            copyFeedback.value = null;
+        }, 6000);
+        showToast(
+            ok ? t('shell.public.publicCopySuccessNext') : t('shell.public.publicCopyErrorDetail'),
+            ok ? 'success' : 'error'
+        );
+    }
+    function copyButtonState(profile) {
+        return copyFeedback.value?.id === profile.id ? copyFeedback.value.status : null;
     }
 
     function importLink(profile) {
@@ -246,11 +421,14 @@
     );
 
     onMounted(() => {
+        detectedPlatform.value = detectPlatform(navigator.userAgent, navigator.maxTouchPoints || 0);
+        if (detectedPlatform.value) platformFilter.value = detectedPlatform.value;
         fetchProfiles();
         fetchClients();
     });
     onUnmounted(() => {
         qrExpanded.value = new Set();
+        clearTimeout(copyFeedbackTimer);
     });
 </script>
 
@@ -304,28 +482,135 @@
 
         <template v-else>
             <LiveGlassCard as="section" fallback-class="glass-regular glass-specular public-hero" class="public-hero">
-                <MaskedHeading :text="heroTitle" />
-                <Motion as="p" v-bind="fadeUp(0.18)">{{ heroLine }}</Motion>
-                <Motion v-if="profiles.length" class="public-hero-meta" v-bind="fadeUp(0.26)">
-                    <span>{{ t('shell.public.groupsCount', { count: profiles.length }) }}</span>
-                    <span v-if="totalNodes" aria-hidden="true" class="public-dot"></span>
-                    <span v-if="totalNodes">{{ t('shell.public.totalNodes', { count: totalNodes }) }}</span>
-                    <span v-if="formatUpdated(firstProfile)" aria-hidden="true" class="public-dot"></span>
-                    <span v-if="formatUpdated(firstProfile)">{{ formatUpdated(firstProfile) }}</span>
+                <div
+                    class="public-hero-grid"
+                    :class="{ 'is-single': profiles.length === 1, 'has-preview': !!firstProfile }"
+                >
+                <div class="public-hero-copy">
+                    <MaskedHeading :text="heroTitle" />
+                    <Motion as="p" v-bind="fadeUp(0.18)">{{ heroLine }}</Motion>
+                    <!-- 聚合统计只在这里：订阅数量 + 节点总数 + 最近更新；
+                         只有 1 组时总数/更新与卡片相同，改由卡片展示一次，不重复 -->
+                    <Motion v-if="profiles.length" class="public-hero-meta" v-bind="fadeUp(0.26)">
+                        <span class="public-hero-chip">
+                            <GlassIcon name="profiles" :size="14" />
+                            {{ t('shell.public.groupsCount', { count: profiles.length }) }}
+                        </span>
+                        <span v-if="totalNodes && profiles.length > 1" class="public-hero-chip">
+                            <GlassIcon name="nodes" :size="14" />
+                            {{ t('shell.public.totalNodes', { count: totalNodes }) }}
+                        </span>
+                        <span v-if="latestUpdatedLabel && profiles.length > 1" class="public-hero-chip">
+                            <GlassIcon name="clock" :size="14" />
+                            {{ latestUpdatedLabel }}
+                        </span>
+                    </Motion>
+                    <Motion class="public-hero-actions" v-bind="fadeUp(0.32)">
+                        <a href="#public-faq" class="public-hero-secondary" @click.prevent="scrollToFaq">
+                            {{ t('shell.public.howToUse') }}
+                            <GlassIcon name="chevronRight" :size="16" />
+                        </a>
+                    </Motion>
+                </div>
+                <Motion
+                    v-if="firstProfile"
+                    as="aside"
+                    class="public-hero-preview"
+                    v-bind="fadeUp(0.24)"
+                    :aria-label="t('shell.public.heroPreview')"
+                >
+                    <div class="public-hero-preview-main">
+                        <span class="public-hero-preview-label">{{ t('shell.public.heroPreview') }}</span>
+                        <strong class="public-hero-preview-name">{{ firstProfile.name }}</strong>
+                        <p v-if="firstProfile.description" class="public-desc">{{ firstProfile.description }}</p>
+                        <div
+                            v-if="trafficRatio(firstProfile) != null"
+                            class="public-traffic-bar"
+                            role="img"
+                            :aria-label="formatTraffic(firstProfile)"
+                        >
+                            <span :style="{ width: `${trafficRatio(firstProfile)}%` }"></span>
+                        </div>
+                        <span v-if="formatTraffic(firstProfile)" class="public-hero-traffic">
+                            {{ formatTraffic(firstProfile) }}
+                        </span>
+                        <span v-if="heroLinkHost" class="public-hero-link">
+                            <GlassIcon name="link" :size="13" />
+                            {{ heroLinkHost }}/•••
+                        </span>
+                        <label class="public-client-label public-hero-client">
+                            <span>{{ t('shell.public.client') }}</span>
+                            <select
+                                :value="clientOf(firstProfile)"
+                                :aria-label="t('shell.public.client')"
+                                @change="selectedClient[firstProfile.id] = $event.target.value"
+                            >
+                                <option v-for="client in CLIENTS" :key="client.id" :value="client.id">
+                                    {{ client.labelKey ? t(client.labelKey) : client.label }}
+                                </option>
+                            </select>
+                        </label>
+                        <!-- 复制订阅链接：首屏最高视觉优先级 -->
+                        <GlassButton
+                            variant="primary"
+                            block
+                            class="public-hero-copy-btn"
+                            :icon="copyButtonState(firstProfile) === 'success' ? 'check' : 'copy'"
+                            @click="copyLink(firstProfile)"
+                        >
+                            {{
+                                copyButtonState(firstProfile) === 'success'
+                                    ? t('shell.public.copied')
+                                    : t('shell.public.copy')
+                            }}
+                        </GlassButton>
+                        <div class="public-hero-sub-actions">
+                            <GlassButton icon="download" @click="importLink(firstProfile)">
+                                {{ t('shell.public.import') }}
+                            </GlassButton>
+                            <button
+                                type="button"
+                                class="public-hero-qr-btn"
+                                :class="{ 'is-open': heroQrExpanded }"
+                                :aria-expanded="heroQrExpanded"
+                                @click="heroQrExpanded = !heroQrExpanded"
+                            >
+                                <GlassIcon name="qr" :size="17" />
+                                {{
+                                    heroQrExpanded
+                                        ? t('shell.public.publicQrHide')
+                                        : t('shell.public.publicQrShow')
+                                }}
+                            </button>
+                        </div>
+                        <p
+                            v-if="copyFeedback?.id === firstProfile.id"
+                            class="public-copy-feedback"
+                            :class="`is-${copyFeedback.status}`"
+                            :role="copyFeedback.status === 'error' ? 'alert' : 'status'"
+                        >
+                            <GlassIcon
+                                :name="copyFeedback.status === 'success' ? 'check' : 'alert'"
+                                :size="15"
+                            />
+                            {{
+                                copyFeedback.status === 'success'
+                                    ? t('shell.public.publicCopySuccessNext')
+                                    : t('shell.public.publicCopyErrorDetail')
+                            }}
+                        </p>
+                        <span class="public-hero-clients">{{ t('shell.public.heroClients') }}</span>
+                    </div>
+                    <figure class="public-hero-qr" :class="{ 'is-expanded': heroQrExpanded }">
+                        <canvas
+                            ref="heroQrCanvas"
+                            :width="heroQrExpanded ? 196 : 112"
+                            :height="heroQrExpanded ? 196 : 112"
+                        ></canvas>
+                        <figcaption>{{ t('shell.public.heroScan') }}</figcaption>
+                    </figure>
                 </Motion>
-                <Motion class="public-hero-actions" v-bind="fadeUp(0.32)">
-                    <GlassButton
-                        v-if="firstProfile"
-                        variant="primary"
-                        icon="copy"
-                        @click="copyLink(firstProfile)"
-                    >
-                        {{ copyFirstLabel }}
-                    </GlassButton>
-                    <a href="#public-faq" class="public-hero-ghost" @click.prevent="scrollToFaq">
-                        {{ t('shell.public.howToUse') }}
-                    </a>
-                </Motion>
+                </div>
             </LiveGlassCard>
 
             <AnnouncementCard
@@ -334,7 +619,7 @@
                 class="public-announcement"
             />
 
-            <Motion class="public-search-row" v-bind="fadeUp(0.4)">
+            <Motion v-if="profiles.length >= 3" class="public-search-row" v-bind="fadeUp(0.4)">
                 <div class="glass-thin public-search">
                     <GlassIcon name="search" :size="18" />
                     <input
@@ -353,7 +638,11 @@
                         <GlassIcon name="x" :size="16" />
                     </button>
                 </div>
-                <span v-if="!loading && profiles.length" class="public-result-count" aria-live="polite">
+                <span
+                    v-if="!loading && profiles.length && search.trim()"
+                    class="public-result-count"
+                    aria-live="polite"
+                >
                     {{ t('shell.public.groupsCount', { count: filteredProfiles.length }) }}
                 </span>
             </Motion>
@@ -389,7 +678,58 @@
                 </GlassButton>
             </section>
 
-            <section v-else class="public-grid">
+            <div v-if="!loading && !error && profiles.length" class="public-steps-wrap">
+            <ol class="public-steps" aria-label="steps">
+                <li
+                    :class="{
+                        'is-done': copyStepState === 'copied',
+                        'is-current': copyStepState === 'error',
+                    }"
+                    :aria-current="copyStepState === 'error' ? 'step' : undefined"
+                >
+                    <span class="public-step-num">
+                        <GlassIcon v-if="copyStepState === 'copied'" name="check" :size="14" />
+                        <template v-else>1</template>
+                    </span>
+                    {{ t('shell.public.stepCopy') }}
+                    <span v-if="copyStepState === 'copied'" class="public-step-state">
+                        {{ t('shell.public.publicStepDone') }}
+                    </span>
+                </li>
+                <li aria-hidden="true" class="public-step-arrow"><GlassIcon name="chevronRight" :size="15" /></li>
+                <li
+                    :class="{ 'is-current': copyStepState === 'copied' }"
+                    :aria-current="copyStepState === 'copied' ? 'step' : undefined"
+                >
+                    <span class="public-step-num">2</span>
+                    {{ t('shell.public.stepClient') }}
+                    <span v-if="copyStepState === 'copied'" class="public-step-state">
+                        {{ t('shell.public.publicStepCurrent') }}
+                    </span>
+                </li>
+                <li aria-hidden="true" class="public-step-arrow"><GlassIcon name="chevronRight" :size="15" /></li>
+                <li><span class="public-step-num">3</span>{{ t('shell.public.stepImport') }}</li>
+            </ol>
+            <p
+                v-if="copyStepState !== 'idle'"
+                class="public-copy-feedback public-steps-feedback"
+                :class="copyStepState === 'copied' ? 'is-success' : 'is-error'"
+                :role="copyStepState === 'error' ? 'alert' : 'status'"
+            >
+                <GlassIcon :name="copyStepState === 'copied' ? 'check' : 'alert'" :size="15" />
+                {{
+                    copyStepState === 'copied'
+                        ? t('shell.public.publicCopySuccessNext')
+                        : t('shell.public.publicCopyErrorDetail')
+                }}
+            </p>
+            </div>
+
+            <section
+                v-if="!loading && !error && filteredProfiles.length"
+                class="public-grid"
+                :class="{ 'public-grid--single': filteredProfiles.length === 1 }"
+            >
                 <Motion
                     v-for="(profile, i) in filteredProfiles"
                     :key="profile.id"
@@ -408,16 +748,18 @@
                             :aria-expanded="qrExpanded.has(profile.id)"
                             @click="toggleQr(profile)"
                         >
-                            <GlassIcon name="qr" :size="19" />
+                            <GlassIcon name="qr" :size="18" />
+                            <span>{{ t('shell.public.qr') }}</span>
                         </button>
                     </header>
                     <p v-if="profile.description" class="public-desc">{{ profile.description }}</p>
+                    <!-- 卡片信息各展示一次：节点数 / 流量 / 更新时间 -->
                     <ul class="public-meta">
                         <li v-if="profile.nodeCount != null" class="public-meta-strong">
                             {{ t('shell.public.nodesCount', { count: profile.nodeCount }) }}
                         </li>
-                        <li v-if="formatUpdated(profile)">{{ formatUpdated(profile) }}</li>
                         <li v-if="formatTraffic(profile)">{{ formatTraffic(profile) }}</li>
+                        <li v-if="formatUpdated(profile)">{{ formatUpdated(profile) }}</li>
                     </ul>
 
                     <div
@@ -436,7 +778,7 @@
                             @change="selectedClient[profile.id] = $event.target.value"
                         >
                             <option v-for="client in CLIENTS" :key="client.id" :value="client.id">
-                                {{ client.label }}
+                                {{ client.labelKey ? t(client.labelKey) : client.label }}
                             </option>
                         </select>
                     </label>
@@ -446,29 +788,91 @@
                     </div>
 
                     <div class="public-card-actions">
-                        <GlassButton variant="primary" icon="copy" @click="copyLink(profile)">
-                            {{ t('shell.public.copy') }}
+                        <GlassButton
+                            variant="primary"
+                            :icon="copyButtonState(profile) === 'success' ? 'check' : 'copy'"
+                            @click="copyLink(profile)"
+                        >
+                            {{
+                                copyButtonState(profile) === 'success'
+                                    ? t('shell.public.copied')
+                                    : t('shell.public.copy')
+                            }}
                         </GlassButton>
                         <GlassButton icon="download" @click="importLink(profile)">
                             {{ t('shell.public.import') }}
                         </GlassButton>
                     </div>
+                    <p
+                        v-if="copyFeedback?.id === profile.id"
+                        class="public-copy-feedback"
+                        :class="`is-${copyFeedback.status}`"
+                        :role="copyFeedback.status === 'error' ? 'alert' : 'status'"
+                    >
+                        <GlassIcon
+                            :name="copyFeedback.status === 'success' ? 'check' : 'alert'"
+                            :size="15"
+                        />
+                        {{
+                            copyFeedback.status === 'success'
+                                ? t('shell.public.publicCopySuccessNext')
+                                : t('shell.public.publicCopyErrorDetail')
+                        }}
+                    </p>
                 </article>
                 </Motion>
             </section>
 
             <section v-if="clients.length" class="public-clients">
                 <h2>{{ t('publicProfiles.clientsTitle') }}</h2>
+                <div class="public-platform-tabs" role="tablist" :aria-label="t('shell.public.client')">
+                    <button
+                        type="button"
+                        role="tab"
+                        class="public-platform-tab"
+                        :class="{ 'is-active': platformFilter === 'all' }"
+                        :aria-selected="platformFilter === 'all'"
+                        @click="selectPlatform('all')"
+                    >
+                        {{ t('shell.public.platformAll') }}
+                    </button>
+                    <button
+                        v-for="platform in clientPlatforms"
+                        :key="platform"
+                        type="button"
+                        role="tab"
+                        class="public-platform-tab"
+                        :class="{ 'is-active': platformFilter === platform }"
+                        :aria-selected="platformFilter === platform"
+                        @click="selectPlatform(platform)"
+                    >
+                        {{ PLATFORM_LABELS[platform] || platform }}
+                        <span v-if="platform === detectedPlatform" class="public-current-platform">
+                            {{ t('shell.public.publicCurrentPlatform') }}
+                        </span>
+                    </button>
+                </div>
+                <p class="public-clients-showing" aria-live="polite">{{ clientsShowingLabel }}</p>
                 <div class="public-grid">
                     <Motion
-                        v-for="(client, i) in clients"
+                        v-for="(client, i) in visibleClients"
                         :key="client.id || client.name"
                         class="public-card-wrap"
                         v-bind="inView(i)"
                     >
-                    <article class="surface-card public-card">
-                        <h3>{{ client.name }}</h3>
-                        <p v-if="client.description" class="public-desc">{{ client.description }}</p>
+                    <article class="surface-card public-card public-client-card">
+                        <h3>
+                            {{ client.name }}
+                            <span
+                                v-if="recommendedClientIds.has(client.id || client.name)"
+                                class="public-recommended"
+                            >
+                                {{ t('shell.public.recommended') }}
+                            </span>
+                        </h3>
+                        <p v-if="client.description" class="public-desc public-client-desc">
+                            {{ client.description }}
+                        </p>
                         <a
                             v-if="client.url"
                             class="public-download"
@@ -476,11 +880,26 @@
                             target="_blank"
                             rel="noopener noreferrer"
                         >
+                            <GlassIcon name="download" :size="16" />
                             {{ t('publicProfiles.download') }}
                             <GlassIcon name="external" :size="15" />
                         </a>
                     </article>
                     </Motion>
+                </div>
+                <div
+                    v-if="filteredClientCount > 4 || hasOtherPlatformClients"
+                    class="public-clients-more"
+                >
+                    <GlassButton
+                        v-if="filteredClientCount > 4"
+                        @click="clientsExpanded = !clientsExpanded"
+                    >
+                        {{ clientsExpandLabel }}
+                    </GlassButton>
+                    <GlassButton v-if="hasOtherPlatformClients" @click="showOtherPlatforms">
+                        {{ t('shell.public.publicShowOtherPlatforms', { count: clients.length }) }}
+                    </GlassButton>
                 </div>
             </section>
 
@@ -495,11 +914,19 @@
                     <p>{{ t(`shell.public.faq${n}A`) }}</p>
                 </details>
                 </Motion>
-                <div v-if="guestbookConfig.enabled" class="public-guestbook">
-                    <GlassButton @click="showGuestbook = true">
-                        {{ t('publicProfiles.guestbook') }}
-                    </GlassButton>
-                </div>
+                <button
+                    v-if="guestbookConfig.enabled"
+                    type="button"
+                    class="surface-card public-guestbook-entry"
+                    @click="showGuestbook = true"
+                >
+                    <GlassIcon name="message" :size="22" />
+                    <span class="public-guestbook-text">
+                        <strong>{{ t('publicProfiles.guestbook') }}</strong>
+                        <small>{{ t('shell.public.guestbookHint') }}</small>
+                    </span>
+                    <GlassIcon name="chevronRight" :size="18" />
+                </button>
             </section>
 
             <Motion
@@ -530,9 +957,74 @@
         position: relative;
         isolation: isolate;
         overflow: hidden;
-        padding: var(--hero-pad);
+        padding: var(--card-pad-lg);
         border-radius: var(--sheet-radius);
         margin-bottom: var(--gap-stack);
+    }
+    .public-hero-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: var(--gap-section);
+        align-items: center;
+        text-align: left;
+    }
+    @media (min-width: 860px) {
+        .public-hero { padding: var(--hero-pad); }
+        .public-hero-grid.has-preview {
+            grid-template-columns: minmax(0, 1.05fr) minmax(340px, 0.95fr);
+        }
+        /* 只有 1 个订阅组：右侧卡片放大占满，避免左重右空留白 */
+        .public-hero-grid.is-single.has-preview {
+            grid-template-columns: minmax(0, 0.85fr) minmax(380px, 1.15fr);
+        }
+        .public-hero-grid.is-single .public-hero-preview {
+            padding: var(--card-pad-lg);
+        }
+        .public-hero-grid.is-single .public-hero-preview-name { font-size: 24px; }
+    }
+    .public-hero-copy { min-width: 0; }
+    .public-hero-chip {
+        display: inline-flex; align-items: center; gap: 6px;
+        min-height: 32px; padding: 4px 12px;
+        border: 1px solid var(--border-subtle); border-radius: var(--radius-pill);
+        background: var(--surface-hover); color: var(--text-2);
+    }
+    .public-hero-preview {
+        display: flex; gap: var(--gap-grid); align-items: stretch;
+        padding: var(--card-pad);
+        border: 1px solid var(--border-subtle); border-radius: var(--card-radius);
+        background: var(--surface-1); box-shadow: var(--shadow-md);
+        min-width: 0;
+    }
+    .public-hero-preview-main {
+        flex: 1; min-width: 0;
+        display: flex; flex-direction: column; gap: 8px; justify-content: center;
+    }
+    .public-hero-preview-label {
+        font-size: var(--micro-size); font-weight: 700; letter-spacing: 0.04em;
+        color: var(--accent); text-transform: uppercase;
+    }
+    .public-hero-preview-name {
+        font-size: 20px; line-height: 1.25; color: var(--text-1); overflow-wrap: anywhere;
+    }
+    .public-hero-link {
+        display: inline-flex; align-items: center; gap: 6px;
+        font-size: var(--caption-size); color: var(--text-2);
+        font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+    }
+    .public-hero-clients { font-size: var(--caption-size); color: var(--text-2); line-height: 1.5; }
+    .public-hero-qr {
+        margin: 0; flex-shrink: 0; align-self: center;
+        display: flex; flex-direction: column; align-items: center; gap: 6px;
+    }
+    .public-hero-qr canvas {
+        width: 112px; height: 112px; border-radius: var(--field-radius);
+        border: 1px solid var(--border-subtle); background: #fff;
+    }
+    .public-hero-qr figcaption { font-size: var(--micro-size); color: var(--text-2); font-weight: 600; }
+    @media (max-width: 480px) {
+        .public-hero-qr canvas { width: 96px; height: 96px; }
+        .public-hero-preview { padding: var(--card-pad-sm); }
     }
     /* Hero 背景光场：中性渐变慢速流动（只动 transform/opacity）；
        背景动画关闭 / plain 预设 / reduced-motion 时静止 */
@@ -573,15 +1065,19 @@
         flex-wrap: wrap;
         margin-top: var(--gap-section);
     }
-    .public-hero-ghost {
-        display: inline-flex; align-items: center; min-height: var(--control-h); padding: 10px var(--control-pad-x);
-        border-radius: var(--radius-pill); color: var(--text-2); font-size: var(--body-size); font-weight: 600;
-        text-decoration: none;
-        transition: background-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    .public-hero-secondary {
+        display: inline-flex; align-items: center; gap: 4px;
+        min-height: var(--control-h); padding: 10px var(--control-pad-x);
+        border: 1px solid var(--border-strong); border-radius: var(--radius-pill);
+        background: var(--surface-2); color: var(--text-1);
+        font-size: var(--body-size); font-weight: 600; text-decoration: none;
+        transition: background-color var(--duration-fast) var(--ease-out),
+            border-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
     }
-    .public-hero-ghost:active { transform: scale(0.97); }
+    .public-hero-secondary:active { transform: scale(0.97); }
+    .public-hero-secondary:focus-visible { outline: none; box-shadow: var(--focus-ring); }
     @media (hover: hover) and (pointer: fine) {
-        .public-hero-ghost:hover { background: var(--surface-hover); color: var(--text-1); }
+        .public-hero-secondary:hover { background: var(--surface-hover); border-color: var(--text-3); }
     }
     .public-cta {
         margin-top: var(--gap-public-section);
@@ -596,7 +1092,7 @@
     .public-cta h2 { font-size: clamp(22px, 4vw, 30px); margin: 0; color: var(--text-1); }
     .public-cta p { margin: 0 0 var(--gap-grid); color: var(--text-2); font-size: var(--body-size); line-height: 1.6; }
     .public-hero :deep(h1) {
-        font-size: clamp(32px, 6vw, 52px);
+        font-size: clamp(30px, 4.5vw, 44px);
         line-height: 1.08;
         margin: 0;
         color: var(--text-1);
@@ -682,8 +1178,12 @@
         overflow-wrap: anywhere;
     }
     .public-qr-btn {
-        width: var(--icon-btn);
+        min-width: var(--icon-btn);
         height: var(--icon-btn);
+        padding: 0 14px;
+        gap: 6px;
+        font-size: var(--caption-size);
+        font-weight: 600;
         flex-shrink: 0;
         display: inline-flex;
         align-items: center;
@@ -711,8 +1211,8 @@
         gap: 6px 14px;
         margin: 0;
         padding: 0;
-        color: var(--text-3);
-        font-size: var(--micro-size);
+        color: var(--text-2);
+        font-size: var(--caption-size);
     }
     .public-client-label {
         display: flex;
@@ -720,7 +1220,7 @@
         justify-content: space-between;
         gap: 12px;
         font-size: var(--caption-size);
-        color: var(--text-3);
+        color: var(--text-2);
         margin-top: auto;
     }
     .public-client-label select {
@@ -781,13 +1281,31 @@
     .public-download {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        justify-content: center;
+        gap: 7px;
         min-height: var(--control-h);
-        color: var(--accent);
+        padding: 10px var(--control-pad-x);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-pill);
+        background: var(--surface-2);
+        color: var(--text-1);
         font-weight: 650;
         font-size: var(--body-size);
         text-decoration: none;
         margin-top: auto;
+        align-self: flex-start;
+        min-width: 168px;
+        transition: background-color var(--duration-fast) var(--ease-out),
+            border-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-download:active { transform: scale(0.97); }
+    .public-download:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-download:hover { background: var(--surface-3); border-color: var(--text-3); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .public-download, .public-hero-secondary { transition: none; }
+        .public-download:active, .public-hero-secondary:active { transform: none; }
     }
     .public-faq-item {
         border-radius: var(--inner-radius);
@@ -820,7 +1338,7 @@
 
     .public-hero-meta {
         display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
-        margin-top: var(--gap-grid); color: var(--text-3);
+        margin-top: var(--gap-stack); color: var(--text-2);
         font-size: var(--caption-size); font-variant-numeric: tabular-nums;
     }
     .public-dot { width: 3px; height: 3px; border-radius: 50%; background: var(--text-3); opacity: 0.7; }
@@ -829,7 +1347,7 @@
         gap: var(--gap-grid); margin-bottom: var(--gap-stack);
     }
     .public-search-row .public-search { flex: 1; margin-bottom: 0; }
-    .public-result-count { color: var(--text-3); font-size: var(--caption-size); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .public-result-count { color: var(--text-2); font-size: var(--caption-size); white-space: nowrap; font-variant-numeric: tabular-nums; }
     .public-search:focus-within { box-shadow: var(--focus-ring); }
     .public-search input::-webkit-search-cancel-button { display: none; }
     .public-search-clear {
@@ -871,4 +1389,137 @@
         .public-result-count { display: none; }
         .public-hero-actions > :first-child { flex: 1 1 auto; }
     }
+
+    /* 三步主流程提示 */
+    .public-steps {
+        list-style: none; display: flex; align-items: center; flex-wrap: wrap;
+        gap: 8px 10px; margin: 0 0 var(--gap-grid); padding: 0;
+        color: var(--text-1); font-size: var(--body-size); font-weight: 600;
+    }
+    .public-steps li { display: inline-flex; align-items: center; gap: 8px; }
+    .public-step-num {
+        width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
+        display: inline-flex; align-items: center; justify-content: center;
+        background: var(--accent); color: var(--accent-contrast);
+        font-size: var(--micro-size); font-weight: 700; font-variant-numeric: tabular-nums;
+    }
+    .public-step-arrow { color: var(--text-2); }
+    /* 平台筛选标签 */
+    .public-platform-tabs {
+        display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: var(--gap-grid);
+    }
+    .public-platform-tab {
+        display: inline-flex; align-items: center; gap: 6px;
+        min-height: 44px; padding: 8px 16px; cursor: pointer;
+        border: 1px solid var(--border-standard); border-radius: var(--radius-pill);
+        background: var(--surface-1); color: var(--text-2);
+        font-size: var(--body-size); font-weight: 600;
+        transition: background-color var(--duration-fast) var(--ease-out),
+            color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-platform-tab:active { transform: scale(0.97); }
+    .public-platform-tab.is-active { background: var(--accent); border-color: var(--accent); color: var(--accent-contrast); }
+    .public-platform-tab:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-platform-tab:not(.is-active):hover { background: var(--surface-hover); color: var(--text-1); }
+    }
+    .public-recommended {
+        display: inline-flex; align-items: center; padding: 1px 8px;
+        border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent);
+        font-size: var(--micro-size); font-weight: 700; vertical-align: middle;
+    }
+    .public-platform-tab.is-active .public-recommended { background: rgb(255 255 255 / 0.22); color: inherit; }
+    .public-client-card h3 { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .public-client-desc { font-size: var(--caption-size); line-height: 1.6; color: var(--text-2); }
+    .public-clients-more { display: flex; justify-content: center; margin-top: var(--gap-grid); }
+    /* 留言板入口：整行卡片，易发现 */
+    .public-guestbook-entry {
+        width: 100%; margin-top: var(--gap-stack); cursor: pointer; text-align: left;
+        display: flex; align-items: center; gap: 14px;
+        padding: var(--card-pad); border-radius: var(--card-radius);
+        color: var(--text-1); min-height: 72px;
+        transition: transform var(--duration-base) var(--ease-spring), border-color var(--duration-fast) var(--ease-out);
+    }
+    .public-guestbook-entry:active { transform: scale(0.99); }
+    .public-guestbook-entry:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-guestbook-entry:hover { transform: translateY(-2px); border-color: var(--border-standard); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .public-guestbook-entry, .public-platform-tab { transition: none; }
+        .public-guestbook-entry:hover, .public-guestbook-entry:active,
+        .public-platform-tab:active { transform: none; }
+    }
+    .public-guestbook-text { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .public-guestbook-text strong { font-size: var(--body-size); }
+    .public-guestbook-text small { color: var(--text-2); font-size: var(--caption-size); }
+
+    /* Hero 右侧操作卡：复制最高优先级，导入/二维码次级 */
+    .public-hero-traffic { font-size: var(--caption-size); color: var(--text-2); font-variant-numeric: tabular-nums; }
+    .public-hero-client { margin-top: 2px; }
+    .public-hero-copy-btn {
+        min-height: var(--control-h-lg, 52px);
+        font-size: 16px;
+        margin-top: 4px;
+    }
+    .public-hero-sub-actions { display: flex; gap: var(--gap-actions); flex-wrap: wrap; }
+    .public-hero-sub-actions > * { flex: 1; }
+    .public-hero-qr-btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+        min-height: var(--control-h); padding: 10px var(--control-pad-x);
+        border: 1px solid var(--border-strong); border-radius: var(--radius-pill);
+        background: var(--surface-2); color: var(--text-1);
+        font-size: var(--body-size); font-weight: 600; cursor: pointer; white-space: nowrap;
+        transition: background-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-hero-qr-btn:active { transform: scale(0.97); }
+    .public-hero-qr-btn.is-open { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+    .public-hero-qr-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-hero-qr-btn:hover { background: var(--surface-hover); }
+    }
+    .public-hero-qr.is-expanded canvas { width: 196px; height: 196px; }
+    @media (max-width: 560px) {
+        .public-hero-preview { flex-direction: column; }
+        .public-hero-qr { align-self: center; }
+    }
+    /* 复制反馈（成功/失败明确状态） */
+    .public-copy-feedback {
+        display: flex; align-items: flex-start; gap: 7px;
+        margin: 0; padding: 10px 12px; border-radius: var(--inner-radius);
+        font-size: var(--caption-size); font-weight: 600; line-height: 1.5;
+    }
+    .public-copy-feedback.is-success { background: var(--success-soft); color: var(--success); }
+    .public-copy-feedback.is-error { background: var(--danger-soft); color: var(--danger); }
+    .public-copy-feedback :deep(svg) { flex-shrink: 0; margin-top: 1px; }
+    /* 三步状态：完成打勾、当前高亮 */
+    .public-steps-wrap { margin: 0 0 var(--gap-grid); }
+    .public-steps-wrap .public-steps { margin-bottom: 0; }
+    .public-steps-feedback { margin-top: 10px; }
+    .public-steps li.is-done { color: var(--success); }
+    .public-steps li.is-done .public-step-num { background: var(--success); color: #fff; }
+    .public-steps li.is-current {
+        padding: 4px 12px 4px 4px; border-radius: var(--radius-pill);
+        background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent);
+    }
+    .public-step-state {
+        font-size: var(--micro-size); font-weight: 700;
+        padding: 1px 8px; border-radius: var(--radius-pill);
+        background: var(--surface-1); color: inherit;
+    }
+    /* 单个订阅组时卡片整行，不留半行空白 */
+    @media (min-width: 720px) {
+        .public-grid--single { grid-template-columns: minmax(0, 1fr); }
+    }
+    /* 客户端：当前平台提示（非推荐）、正在显示说明 */
+    .public-current-platform {
+        display: inline-flex; align-items: center; padding: 1px 8px;
+        border-radius: var(--radius-pill); border: 1px solid currentColor;
+        font-size: var(--micro-size); font-weight: 700; vertical-align: middle;
+    }
+    .public-clients-showing {
+        margin: 0 0 var(--gap-grid); color: var(--text-2);
+        font-size: var(--caption-size); font-variant-numeric: tabular-nums;
+    }
+    .public-clients-more { flex-wrap: wrap; gap: var(--gap-actions); }
 </style>

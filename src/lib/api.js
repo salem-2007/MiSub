@@ -12,7 +12,9 @@ import { t } from '../i18n/index.js';
  * @returns {Object} 标准错误响应
  */
 function handleApiError(error, context = '') {
-    console.error(`[API Error - ${context}]`, error);
+    // 401 是未登录访客的预期状态（登录页/公开页），不刷控制台错误
+    const isAuth = (error instanceof APIError && error.status === 401) || error.message === 'UNAUTHORIZED';
+    if (!isAuth) console.error(`[API Error - ${context}]`, error);
 
     let errorType = 'unknown';
     let errorMessage = t('subscriptions.unknownError');

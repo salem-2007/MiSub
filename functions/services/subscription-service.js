@@ -31,6 +31,13 @@ import {
     applyFilterRules as applyFilterRulesShared,
     applySubscriptionTransforms as applySubscriptionTransformsShared,
 } from './subscription-node-transform.js';
+import { applyUnifiedOutputFilter } from '../modules/inspection/output-filter.js';
+import { normalizeNodeInspectionSettings } from '../modules/inspection/inspection-settings.js';
+import {
+    loadBlacklistState,
+    loadInspectionState,
+    resolveIdentitySecret,
+} from '../modules/inspection/inspection-store.js';
 
 /**
  * 订阅获取配置常量
@@ -625,6 +632,36 @@ function createConcurrencyLimiter(limit) {
 }
 
 /**
+ * 统一订阅输出过滤层（订阅组生成阶段，格式转换前统一执行）：
+ * 黑名单已排除 / 节点级禁用 / 用户设置隐藏不可用。
+ * 存储不可用或无上下文时 fail-open 返回原列表，检测模块故障不拖垮订阅服务。
+ */
+async function applyUnifiedFilterStage(context, config, lines) {
+    try {
+        const storage = context?.storage;
+        const env = context?.env;
+        if (!storage || !env || !Array.isArray(lines) || lines.length === 0) return lines;
+        const nodeInspection = normalizeNodeInspectionSettings(config?.nodeInspection);
+        const [blacklist, inspection, secret] = await Promise.all([
+            loadBlacklistState(storage),
+            loadInspectionState(storage),
+            resolveIdentitySecret(env),
+        ]);
+        const result = await applyUnifiedOutputFilter(lines, {
+            secret,
+            blacklistState: blacklist,
+            inspectionByFingerprint: inspection.nodes,
+            hideUnavailable: nodeInspection.blacklist.hideUnavailable,
+        });
+        if (context) context.outputFilterStats = result.stats;
+        return result.kept;
+    } catch (error) {
+        console.warn('[NodeInspection] output filter skipped:', error?.message || error);
+        return lines;
+    }
+}
+
+/**
  * 生成组合节点列表
  * @param {Object} context - 请求上下文
  * @param {Object} config - 配置对象
@@ -965,6 +1002,10 @@ export async function generateCombinedNodeList(
 
     // 去重，保留原始顺序中的第一次出现
     let currentLines = [...new Set(rawCombinedLines)];
+
+    // 统一输出过滤层：黑名单/禁用/隐藏不可用在生成阶段统一过滤，
+    // 之后所有格式（Clash/sing-box/Base64/...）共用同一份过滤后列表。
+    currentLines = await applyUnifiedFilterStage(context, config, currentLines);
 
     if (!shouldKeepEmoji) {
         currentLines = currentLines.map((line) => removeFlagEmoji(line));

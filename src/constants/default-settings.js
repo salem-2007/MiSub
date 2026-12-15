@@ -25,6 +25,11 @@ export const DEFAULT_SETTINGS = {
     mergeExpireStrategy: 'max',
     NotifyThresholdDays: 3,
     NotifyThresholdPercent: 90,
+    // 订阅源卡片/详情的流量与到期预警阈值（仅界面着色，旧数据缺失时用这些默认值）
+    warnTrafficPercent: 80,
+    warnTrafficCriticalPercent: 90,
+    warnExpireDays: 7,
+    warnExpireCriticalDays: 3,
     enableTrafficNode: false,
     enableFlagEmoji: true,
     enablePublicPage: true,

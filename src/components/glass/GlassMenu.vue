@@ -70,6 +70,7 @@
             :aria-haspopup="true"
             :aria-expanded="open"
             :aria-label="label || undefined"
+            :title="label || undefined"
             @click="toggle"
         >
             <slot name="trigger">

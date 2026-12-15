@@ -1,11 +1,10 @@
 <script setup>
-    import { computed } from 'vue';
+    import { computed, onMounted, onUnmounted, ref } from 'vue';
     import { storeToRefs } from 'pinia';
     import GlassIcon from '../components/glass/GlassIcon.vue';
     import GlassMenu from '../components/glass/GlassMenu.vue';
     import { useThemeStore } from '../stores/theme.js';
-    import { useVersionStore } from '../stores/version.js';
-    import { useI18n } from '../i18n/index.js';
+        import { useI18n } from '../i18n/index.js';
     import logoUrl from '../assets/logo.svg';
 
     const props = defineProps({
@@ -19,7 +18,6 @@
     const { t, locale, setLocale } = useI18n();
     const themeStore = useThemeStore();
     const { themeMode } = storeToRefs(themeStore);
-    const { currentVersion } = storeToRefs(useVersionStore());
 
     const themeItems = computed(() => [
         { id: 'system', label: t('shell.themeSystem'), icon: 'monitor', checked: themeMode.value === 'system' },
@@ -30,6 +28,16 @@
         const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
     }
+    // 滚动后导航栏加深：更高不透明度 + 强模糊 + 更强边框，内容不透出
+    const scrolled = ref(false);
+    function onScroll() {
+        scrolled.value = window.scrollY > 8;
+    }
+    onMounted(() => {
+        onScroll();
+        window.addEventListener('scroll', onScroll, { passive: true });
+    });
+    onUnmounted(() => window.removeEventListener('scroll', onScroll));
     const languageItems = computed(() => [
         { id: 'zh-CN', label: '简体中文', checked: locale.value === 'zh-CN' },
         { id: 'en-US', label: 'English', checked: locale.value === 'en-US' },
@@ -38,7 +46,11 @@
 
 <template>
     <div class="public-shell" :class="{ 'public-shell--full': fullWidth }">
-        <header v-if="!hideHeader" class="glass-regular glass-specular public-topbar">
+        <header
+            v-if="!hideHeader"
+            class="glass-regular glass-specular public-topbar"
+            :class="{ 'is-scrolled': scrolled }"
+        >
             <div class="public-brand">
                 <img v-if="!hideBranding" :src="logoUrl" alt="" width="28" height="28" />
                 <span v-if="!hideBranding">{{ siteName }}</span>
@@ -70,15 +82,11 @@
             <div class="public-footer-row">
                 <span v-if="!hideBranding" class="public-footer-brand">{{ siteName }}</span>
                 <span class="public-footer-meta">
-                    <span v-if="currentVersion" class="public-footer-mono">
-                        {{ t('shell.public.version', { version: currentVersion }) }}
-                    </span>
                     <button type="button" class="public-footer-top" @click="scrollTop">
                         {{ t('shell.public.backToTop') }}
                     </button>
                 </span>
             </div>
-            <span v-if="!hideBranding" class="public-footer-mark" aria-hidden="true">{{ siteName }}</span>
         </footer>
     </div>
 </template>
@@ -102,6 +110,28 @@
         justify-content: space-between;
         padding: 6px 10px 6px 16px;
         min-height: var(--topbar-h);
+        transition:
+            background-color var(--duration-base) var(--ease-out),
+            border-color var(--duration-base) var(--ease-out),
+            box-shadow var(--duration-base) var(--ease-out);
+    }
+    /* 滚动状态：背景接近实底 + 强 backdrop blur + 强边框，滚动内容不透出、不与导航文字重叠 */
+    .public-topbar.is-scrolled {
+        background: color-mix(in srgb, var(--surface-1) 90%, transparent);
+        -webkit-backdrop-filter: blur(28px) saturate(180%);
+        backdrop-filter: blur(28px) saturate(180%);
+        border-color: var(--border-strong);
+        box-shadow: var(--glass-highlight), var(--shadow-lg, var(--shadow-md));
+    }
+    @media (prefers-reduced-transparency: reduce) {
+        .public-topbar.is-scrolled {
+            background: var(--glass-solid);
+            -webkit-backdrop-filter: none;
+            backdrop-filter: none;
+        }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .public-topbar { transition: none; }
     }
     .public-brand {
         display: flex;
@@ -151,7 +181,6 @@
     }
     .public-footer-brand { color: var(--text-2); font-weight: 650; font-size: var(--caption-size); }
     .public-footer-meta { display: inline-flex; align-items: center; gap: 16px; margin-left: auto; }
-    .public-footer-mono { font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.02em; }
     .public-footer-top {
         border: 0; background: transparent; color: var(--text-3); font-size: 12px;
         min-height: var(--control-h); padding: 8px 6px; cursor: pointer;
@@ -160,20 +189,5 @@
     .public-footer-top:active { transform: scale(0.97); }
     @media (hover: hover) and (pointer: fine) {
         .public-footer-top:hover { color: var(--text-1); text-decoration: underline; text-underline-offset: 3px; }
-    }
-    /* 超大低对比字标水印：底边裁切、无动画、aria-hidden */
-    .public-footer-mark {
-        display: block;
-        text-align: center;
-        font-size: clamp(88px, 18vw, 190px);
-        font-weight: 800;
-        letter-spacing: -0.04em;
-        line-height: 0.78;
-        color: var(--text-1);
-        opacity: 0.055;
-        transform: translateY(24%);
-        pointer-events: none;
-        user-select: none;
-        white-space: nowrap;
     }
 </style>
