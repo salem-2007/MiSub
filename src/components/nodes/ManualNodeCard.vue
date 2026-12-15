@@ -32,6 +32,7 @@
     const emit = defineEmits([
         'delete',
         'edit',
+        'rename',
         'toggle-select',
         'filter-group',
         'ping',
@@ -366,6 +367,16 @@
                                       ? t('notices.copyFailed')
                                       : t('actions.copyLink')
                             }}
+                        </button>
+                        <button
+                            type="button"
+                            class="node-card-menu-item"
+                            @click="
+                                emit('rename');
+                                close();
+                            "
+                        >
+                            {{ t('actions.rename') }}
                         </button>
                         <button
                             v-if="node.group"

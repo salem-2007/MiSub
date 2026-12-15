@@ -36,9 +36,9 @@ describe('version consistency', () => {
     });
 
     it('README 徽章、版本文案与更新日志版本与 package.json 一致', () => {
-        expect(readme).toContain('badge/version-v' + pkg.version + '-indigo.svg');
+        expect(readme).toContain('badge/version-v' + pkg.version + '-neutral.svg');
         expect(readme).toContain('Current version: `v' + pkg.version + '`');
-        expect(readmeZh).toContain('badge/version-v' + pkg.version + '-indigo.svg');
+        expect(readmeZh).toContain('badge/version-v' + pkg.version + '-neutral.svg');
         expect(readmeZh).toContain('### v' + pkg.version + ' (');
     });
 });

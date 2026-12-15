@@ -147,3 +147,24 @@ settings 新增字段（旧字段 `BotToken` / `ChatID` / `telegram_push_config`
   导入新增二次确认；`allow_all_users` 不再放行非管理员（运维安全要求）。
 - 备份导出不含 AI key 与 TG 凭据；恢复默认不覆盖 `telegramAdminChatIds`、
   `aiOps`、`telegram_push_config`（与 Token 类字段同级保护）。
+
+## 8. TG 内管理 AI 配置（/ai）
+
+仅管理员白名单可用，写操作走 inline 二次确认，审计脱敏（Key/敏感头不进日志）。
+
+| 指令 | 说明 |
+| --- | --- |
+| `/ai` | 查看当前配置：启用状态、Base URL、模型、Key 掩码（末 4 位）、自定义请求头（敏感值掩码） |
+| `/ai set base <URL>` | 修改 Base URL（需确认） |
+| `/ai set key <Key>` | 修改 API Key（需确认；确认后请删除发送 Key 的原消息） |
+| `/ai set model <名称>` | 修改模型（需确认；也可自然语言「把模型换成 xxx」） |
+| `/ai set enabled on\|off` | 启用/停用 AI 运维（需确认） |
+| `/ai header set <名称> <值>` | 增改自定义请求头，如 `User-Agent`、`X-xxx`（需确认） |
+| `/ai header del <名称>` | 删除请求头（需确认） |
+| `/ai test` | 测试连接（调 `/v1/models`，报告当前模型是否可用） |
+| `/ai models` | 列出可用模型 |
+
+配置存 `settings.aiOps`（含 `headers` 对象，旧数据无此字段时自动补空对象）。
+`Authorization` / `Content-Type` 等系统头不能自定义，AI 请求时自定义头与系统头合并发送。
+环境变量 `AI_OPS_BASE_URL` / `AI_OPS_API_KEY` / `AI_OPS_MODEL` / `AI_OPS_HEADERS`（JSON 对象）
+优先：环境变量配置时 TG 内拒绝修改并提示去平台改。设置页 AI 配置同步提供请求头编辑。

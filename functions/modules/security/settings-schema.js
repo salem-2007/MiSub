@@ -75,6 +75,14 @@ export function migrateSettings(input) {
         baseUrl: typeof aiOps.baseUrl === 'string' ? aiOps.baseUrl : '',
         apiKey: typeof aiOps.apiKey === 'string' ? aiOps.apiKey : '',
         model: typeof aiOps.model === 'string' ? aiOps.model : '',
+        headers:
+            aiOps.headers && typeof aiOps.headers === 'object' && !Array.isArray(aiOps.headers)
+                ? Object.fromEntries(
+                      Object.entries(aiOps.headers)
+                          .filter(([k, v]) => typeof k === 'string' && typeof v === 'string')
+                          .slice(0, 20)
+                  )
+                : {},
     };
     const githubOAuth =
         settings.githubOAuth &&

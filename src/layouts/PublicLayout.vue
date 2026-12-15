@@ -28,16 +28,53 @@
         const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
     }
+    const GITHUB_REPO_URL = 'https://github.com/salem-2007/MiSub';
+    const dockNav = computed(() => [
+        { id: 'public-profiles', label: t('shell.public.navProfiles') },
+        { id: 'public-clients', label: t('shell.public.navClients') },
+        { id: 'public-faq', label: t('shell.public.navFaq') },
+        { id: 'public-guestbook', label: t('shell.public.navGuestbook') },
+    ]);
+    const activeSection = ref('');
+    function scrollToSection(id) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+        activeSection.value = id;
+    }
     // 滚动后导航栏加深：更高不透明度 + 强模糊 + 更强边框，内容不透出
     const scrolled = ref(false);
+    let sectionObserver = null;
     function onScroll() {
         scrolled.value = window.scrollY > 8;
     }
     onMounted(() => {
         onScroll();
         window.addEventListener('scroll', onScroll, { passive: true });
+        if ('IntersectionObserver' in window) {
+            sectionObserver = new IntersectionObserver(
+                (entries) => {
+                    for (const entry of entries) {
+                        if (entry.isIntersecting) activeSection.value = entry.target.id;
+                    }
+                },
+                { rootMargin: '-30% 0px -60% 0px' }
+            );
+            const observeSections = () => {
+                for (const item of dockNav.value) {
+                    const el = document.getElementById(item.id);
+                    if (el) sectionObserver.observe(el);
+                }
+            };
+            observeSections();
+            setTimeout(observeSections, 800);
+        }
     });
-    onUnmounted(() => window.removeEventListener('scroll', onScroll));
+    onUnmounted(() => {
+        window.removeEventListener('scroll', onScroll);
+        sectionObserver?.disconnect();
+    });
     const languageItems = computed(() => [
         { id: 'zh-CN', label: '简体中文', checked: locale.value === 'zh-CN' },
         { id: 'en-US', label: 'English', checked: locale.value === 'en-US' },
@@ -55,7 +92,29 @@
                 <img v-if="!hideBranding" :src="logoUrl" alt="" width="28" height="28" />
                 <span v-if="!hideBranding">{{ siteName }}</span>
             </div>
+            <nav class="public-dock-nav" :aria-label="siteName">
+                <button
+                    v-for="item in dockNav"
+                    :key="item.id"
+                    type="button"
+                    class="public-dock-link"
+                    :class="{ 'is-active': activeSection === item.id }"
+                    @click="scrollToSection(item.id)"
+                >
+                    {{ item.label }}
+                </button>
+            </nav>
             <div class="public-actions">
+                <a
+                    class="public-dock-github"
+                    :href="GITHUB_REPO_URL"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    :aria-label="t('shell.public.githubRepo')"
+                    :title="t('shell.public.githubRepo')"
+                >
+                    <GlassIcon name="github" :size="19" />
+                </a>
                 <GlassMenu :items="languageItems" :label="t('shell.language')" @select="(i) => setLocale(i.id)">
                     <template #trigger><GlassIcon name="globe" :size="19" /></template>
                 </GlassMenu>
@@ -82,6 +141,15 @@
             <div class="public-footer-row">
                 <span v-if="!hideBranding" class="public-footer-brand">{{ siteName }}</span>
                 <span class="public-footer-meta">
+                    <a
+                        class="public-footer-github"
+                        :href="GITHUB_REPO_URL"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        <GlassIcon name="github" :size="17" />
+                        <span>{{ t('shell.public.githubRepo') }}</span>
+                    </a>
                     <button type="button" class="public-footer-top" @click="scrollTop">
                         {{ t('shell.public.backToTop') }}
                     </button>
@@ -104,10 +172,11 @@
         z-index: var(--z-nav);
         margin: var(--chrome-offset) auto 0;
         width: min(var(--layout-max-public), calc(100% - 2 * var(--page-gutter)));
-        border-radius: var(--chrome-radius);
+        border-radius: 999px;
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
         padding: 6px 10px 6px 16px;
         min-height: var(--topbar-h);
         transition:
@@ -141,11 +210,47 @@
         font-weight: 700;
         min-width: 0;
     }
+    .public-dock-nav {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        margin: 0 auto;
+        min-width: 0;
+        overflow-x: auto;
+        scrollbar-width: none;
+    }
+    .public-dock-nav::-webkit-scrollbar { display: none; }
+    .public-dock-link {
+        border: 0; background: transparent; color: var(--text-2);
+        font-size: 13px; font-weight: 600; white-space: nowrap;
+        min-height: 44px; padding: 8px 12px; border-radius: 999px; cursor: pointer;
+        transition: color var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-dock-link.is-active { color: var(--text-1); background: var(--surface-2, var(--glass-solid)); }
+    .public-dock-link:active { transform: scale(0.97); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-dock-link:hover { color: var(--text-1); }
+    }
     .public-actions {
         display: flex;
         align-items: center;
         gap: 2px;
         flex-shrink: 0;
+    }
+    .public-dock-github {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 44px; height: 44px; border-radius: 999px; color: var(--text-2);
+        transition: color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-dock-github:active { transform: scale(0.97); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-dock-github:hover { color: var(--text-1); }
+    }
+    @media (max-width: 640px) {
+        .public-topbar { padding: 4px 6px 4px 10px; gap: 2px; }
+        .public-brand span { display: none; }
+        .public-dock-link { padding: 8px 6px; font-size: 12px; }
+        .public-dock-github { width: 38px; }
     }
     .public-main {
         flex: 1;
@@ -185,6 +290,16 @@
         border: 0; background: transparent; color: var(--text-3); font-size: 12px;
         min-height: var(--control-h); padding: 8px 6px; cursor: pointer;
         transition: color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-footer-github {
+        display: inline-flex; align-items: center; gap: 7px;
+        min-height: 44px; padding: 8px 6px; color: var(--text-3);
+        font-size: 12px; font-weight: 600; text-decoration: none;
+        transition: color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-footer-github:active { transform: scale(0.97); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-footer-github:hover { color: var(--text-1); text-decoration: underline; text-underline-offset: 3px; }
     }
     .public-footer-top:active { transform: scale(0.97); }
     @media (hover: hover) and (pointer: fine) {

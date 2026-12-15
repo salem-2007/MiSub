@@ -34,6 +34,7 @@ export const TELEGRAM_OPS_COMMANDS = [
     '/refresh',
     '/check',
     '/add',
+    '/ai',
 ];
 export const OPS_CONFIRM_TTL_MS = 5 * 60 * 1000;
 export const OPS_PAGE_SIZE = 15;
@@ -82,6 +83,31 @@ export function normalizeIdList(value) {
  * 解析 AI 运维配置：环境变量优先于 settings.aiOps。
  * 返回的 apiKey 只供服务端调用，禁止回显前端/写日志。
  */
+const BLOCKED_AI_HEADERS = new Set(['authorization', 'content-type', 'host', 'content-length', 'connection']);
+export function normalizeAiHeaders(input) {
+    const out = {};
+    const entries = Array.isArray(input)
+        ? input.map((h) => [h?.name, h?.value])
+        : input && typeof input === 'object'
+          ? Object.entries(input)
+          : [];
+    for (const [rawName, rawValue] of entries.slice(0, 20)) {
+        const name = String(rawName || '').trim();
+        const value = String(rawValue ?? '').trim();
+        if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(name) || !value || value.length > 500) continue;
+        if (BLOCKED_AI_HEADERS.has(name.toLowerCase())) continue;
+        out[name] = value;
+    }
+    return out;
+}
+export function maskSecret(value) {
+    const v = String(value || '');
+    return v ? `••••${v.slice(-4)}` : '未设置';
+}
+function isSensitiveHeader(name) {
+    return /(key|token|secret|auth|cookie|password)/i.test(name);
+}
+
 export function resolveAiOpsConfig(settings = {}, env = {}) {
     const stored = settings?.aiOps && typeof settings.aiOps === 'object' ? settings.aiOps : {};
     const envBaseUrl = String(env?.AI_OPS_BASE_URL || '').trim();
@@ -90,7 +116,12 @@ export function resolveAiOpsConfig(settings = {}, env = {}) {
     const baseUrl = (envBaseUrl || String(stored.baseUrl || '').trim()).replace(/\/+$/, '');
     const apiKey = envApiKey || String(stored.apiKey || '').trim();
     const model = envModel || String(stored.model || '').trim();
-    const envConfigured = Boolean(envBaseUrl || envApiKey || envModel);
+    let envHeaders = null;
+    if (env?.AI_OPS_HEADERS) {
+        try { envHeaders = normalizeAiHeaders(JSON.parse(env.AI_OPS_HEADERS)); } catch { envHeaders = {}; }
+    }
+    const headers = envHeaders ?? normalizeAiHeaders(stored.headers);
+    const envConfigured = Boolean(envBaseUrl || envApiKey || envModel || envHeaders);
     // 环境变量配置视为显式开启；settings 配置需 enabled=true。
     const enabled = envConfigured ? true : stored.enabled === true;
     return {
@@ -98,6 +129,7 @@ export function resolveAiOpsConfig(settings = {}, env = {}) {
         baseUrl,
         apiKey,
         model,
+        headers,
         configured: Boolean(enabled && baseUrl && apiKey && model),
         source: envConfigured ? 'env' : 'settings',
         hasStoredKey: Boolean(String(stored.apiKey || '').trim()),
@@ -359,6 +391,7 @@ export function buildOpsHelpText(aiConfigured = false) {
         `/refresh [名称/序号] - 刷新订阅（写操作，需确认）\n` +
         `/check [名称/序号] - 测活/失效检查\n` +
         `/add &lt;链接&gt; - 添加订阅或节点（自动识别，需确认）\n` +
+        `/ai - 查看/管理 AI 配置（/ai set、/ai header、/ai test、/ai models）\n` +
         `/help - 本帮助（旧命令 /list /delete /bind 等仍可用，写操作需确认）\n\n` +
         (aiConfigured
             ? `💬 也可以直接说自然语言，如「哪个订阅快到期」「清理失效节点」。`
@@ -940,6 +973,11 @@ export function describeWriteTool(ctx, tool, args = {}) {
                 args: { ids: candidates.map(({ item }) => String(item.id)) },
             };
         }
+        case 'ai_config_set': {
+            const ai = resolveAiOpsConfig(ctx.settings, ctx.env);
+            if (ai.source === 'env') return { empty: '⛔ AI 配置由环境变量管理（AI_OPS_*），不能在 TG 里修改，请去平台改环境变量。' };
+            return { summary: String(args.summary || '修改 AI 配置'), args: { patch: args.patch || {} } };
+        }
         case 'legacy_command':
             return {
                 summary: `执行命令：${String(args.text || '')
@@ -1099,6 +1137,15 @@ export async function executeWriteTool(ctx, tool, args = {}) {
             });
             return { text: `${args.enabled ? '✅ 已启用' : '⛔ 已停用'} ${changed} 项。` };
         }
+        case 'ai_config_set': {
+            const patch = args.patch || {};
+            const current = ctx.settings?.aiOps && typeof ctx.settings.aiOps === 'object' ? ctx.settings.aiOps : {};
+            ctx.settings = { ...(ctx.settings || {}), aiOps: { enabled: false, baseUrl: '', apiKey: '', model: '', headers: {}, ...current, ...patch } };
+            if (typeof ctx.persistSettings === 'function') await ctx.persistSettings(ctx.settings);
+            else if (ctx.adapter?.put) await ctx.adapter.put(KV_KEY_SETTINGS, ctx.settings);
+            await recordOpsAudit(ctx, 'ai_config_set', 'ok', { fields: Object.keys(patch) });
+            return { text: '✅ AI 配置已更新。发送 /ai 查看当前配置，/ai test 测试连接。' };
+        }
         case 'legacy_command':
         case 'legacy_input':
         case 'legacy_callback': {
@@ -1136,6 +1183,94 @@ export async function requestWriteTool(ctx, tool, args = {}) {
 
 // ==================== 指令分发 ====================
 
+export function buildAiConfigText(settings = {}, env = {}) {
+    const ai = resolveAiOpsConfig(settings, env);
+    const headerLines = Object.entries(ai.headers || {}).map(([n, v]) => `• ${escapeHtml(n)}: ${escapeHtml(isSensitiveHeader(n) ? maskSecret(v) : v)}`);
+    return (
+        `🤖 <b>AI 运维配置</b>\n\n` +
+        `状态：${ai.enabled ? '✅ 启用' : '⛔ 未启用'}${ai.configured ? '（已配置）' : '（未配置完整）'}\n` +
+        `来源：${ai.source === 'env' ? '环境变量（TG 内不可改）' : '设置页/TG'}\n` +
+        `Base URL：${escapeHtml(ai.baseUrl || '未设置')}\n` +
+        `模型：${escapeHtml(ai.model || '未设置')}\n` +
+        `API Key：${escapeHtml(maskSecret(ai.apiKey))}\n` +
+        `自定义请求头（${headerLines.length}）：${headerLines.length ? '\n' + headerLines.join('\n') : '无'}\n\n` +
+        `/ai set base|key|model &lt;值&gt; 修改（需确认）\n/ai set enabled on|off\n/ai header set &lt;名称&gt; &lt;值&gt; · /ai header del &lt;名称&gt;\n/ai test 测试连接 · /ai models 列模型`
+    );
+}
+
+async function fetchAiModels(ctx, ai) {
+    const fetchImpl = ctx.fetchImpl || fetch;
+    const base = ai.baseUrl.replace(/\/chat\/completions$/i, '').replace(/\/+$/, '');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Number(ctx.aiTimeoutMs) || 30000);
+    try {
+        const response = await fetchImpl(`${base}/models`, {
+            headers: { ...(ai.headers || {}), Authorization: `Bearer ${ai.apiKey}` },
+            signal: controller.signal,
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return (data?.data || []).map((m) => String(m?.id || '')).filter(Boolean);
+    } finally { clearTimeout(timer); }
+}
+
+export async function handleAiCommand(ctx, argText) {
+    const ai = resolveAiOpsConfig(ctx.settings, ctx.env);
+    const parts = String(argText || '').trim().split(/\s+/).filter(Boolean);
+    const sub = (parts[0] || 'show').toLowerCase();
+    if (sub === 'show' || sub === 'config') return { text: buildAiConfigText(ctx.settings, ctx.env) };
+    if (sub === 'test' || sub === 'models') {
+        if (!ai.baseUrl || !ai.apiKey) return { text: '❌ AI 未配置完整（缺 Base URL 或 API Key），先用 /ai set 配置。' };
+        try {
+            const models = await fetchAiModels(ctx, ai);
+            await recordOpsAudit(ctx, `ai:${sub}`, 'ok', { count: models.length });
+            if (sub === 'test') return { text: `✅ AI 连接正常，接口返回 ${models.length} 个模型${ai.model ? (models.includes(ai.model) ? `，当前模型 ${escapeHtml(ai.model)} 可用` : `，⚠️ 当前模型 ${escapeHtml(ai.model)} 不在列表中`) : ''}。` };
+            return { text: truncateTelegramText(`🧠 <b>可用模型（${models.length}）</b>\n\n${models.slice(0, 30).map((m) => `• ${escapeHtml(m)}${m === ai.model ? '（当前）' : ''}`).join('\n')}${models.length > 30 ? `\n… 等 ${models.length} 个` : ''}\n\n用 /ai set model &lt;名称&gt; 切换。`) };
+        } catch (error) {
+            await recordOpsAudit(ctx, `ai:${sub}`, 'error', { error: redactForAudit(error?.message || '') });
+            return { text: `⚠️ AI 接口${error?.name === 'AbortError' ? '响应超时' : `请求失败（${escapeHtml(String(error?.message || '未知错误').slice(0, 80))}）`}，请检查 Base URL、Key 与请求头。` };
+        }
+    }
+    if (sub === 'set') {
+        const field = (parts[1] || '').toLowerCase();
+        const value = parts.slice(2).join(' ').trim();
+        if (!value) return { text: '用法：/ai set base|key|model <值>，或 /ai set enabled on|off' };
+        if (field === 'base') {
+            if (!/^https?:\/\//i.test(value)) return { text: '❌ Base URL 必须是 http(s) 地址。' };
+            return requestWriteTool(ctx, 'ai_config_set', { patch: { baseUrl: value.replace(/\/+$/, '') }, summary: `修改 AI Base URL 为 ${value}` });
+        }
+        if (field === 'key') return requestWriteTool(ctx, 'ai_config_set', { patch: { apiKey: value }, summary: `修改 AI API Key（${maskSecret(value)}）。确认后请删除你发送 Key 的原消息。` });
+        if (field === 'model') return requestWriteTool(ctx, 'ai_config_set', { patch: { model: value }, summary: `修改 AI 模型为 ${value}` });
+        if (field === 'enabled') {
+            const on = ['on', 'true', '1', '开'].includes(value.toLowerCase());
+            return requestWriteTool(ctx, 'ai_config_set', { patch: { enabled: on }, summary: `${on ? '启用' : '停用'} AI 运维` });
+        }
+        return { text: '用法：/ai set base|key|model <值>，或 /ai set enabled on|off' };
+    }
+    if (sub === 'header') {
+        const action = (parts[1] || 'list').toLowerCase();
+        if (action === 'list') return { text: buildAiConfigText(ctx.settings, ctx.env) };
+        const name = parts[2] || '';
+        if (!name) return { text: '用法：/ai header set <名称> <值>，或 /ai header del <名称>' };
+        if (BLOCKED_AI_HEADERS.has(name.toLowerCase())) return { text: `❌ ${escapeHtml(name)} 由系统管理，不能自定义。` };
+        const headers = { ...(ai.headers || {}) };
+        if (action === 'set') {
+            const value = parts.slice(3).join(' ').trim();
+            if (!value) return { text: '用法：/ai header set <名称> <值>' };
+            headers[name] = value;
+            return requestWriteTool(ctx, 'ai_config_set', { patch: { headers: normalizeAiHeaders(headers) }, summary: `设置 AI 请求头 ${name}: ${isSensitiveHeader(name) ? maskSecret(value) : value}` });
+        }
+        if (action === 'del' || action === 'delete' || action === 'rm') {
+            const key = Object.keys(headers).find((k) => k.toLowerCase() === name.toLowerCase());
+            if (!key) return { text: `❌ 没有请求头 ${escapeHtml(name)}。` };
+            delete headers[key];
+            return requestWriteTool(ctx, 'ai_config_set', { patch: { headers }, summary: `删除 AI 请求头 ${key}` });
+        }
+        return { text: '用法：/ai header set <名称> <值>，或 /ai header del <名称>' };
+    }
+    return { text: buildAiConfigText(ctx.settings, ctx.env) };
+}
+
 /** 处理运维指令，返回 { text, reply_markup? }。 */
 export async function handleOpsCommand(ctx, parsed) {
     const { command, args, argText } = parsed;
@@ -1163,6 +1298,8 @@ export async function handleOpsCommand(ctx, parsed) {
             }
             return requestWriteTool(ctx, 'add_items', { items: classified.items });
         }
+        case '/ai':
+            return handleAiCommand(ctx, argText);
         default:
             return { text: buildOpsHelpText(resolveAiOpsConfig(ctx.settings, ctx.env).configured) };
     }
@@ -1294,6 +1431,26 @@ const AI_TOOLS = [
     {
         type: 'function',
         function: {
+            name: 'get_ai_config',
+            description: '查看 AI 运维配置（Base URL、模型、启用状态、请求头名称，Key 掩码）',
+            parameters: { type: 'object', properties: {} },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'set_ai_model',
+            description: '切换 AI 模型（写操作，将走二次确认）。禁止用此工具设置 API Key',
+            parameters: {
+                type: 'object',
+                properties: { model: { type: 'string', description: '模型名' } },
+                required: ['model'],
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
             name: 'cleanup_invalid',
             description: '清理重复/过期/失效项目（写操作，将走二次确认）',
             parameters: { type: 'object', properties: {} },
@@ -1308,6 +1465,7 @@ const READ_TOOLS = new Set([
     'list_profiles',
     'get_expiring_subscriptions',
     'check_health',
+    'get_ai_config',
 ]);
 const AI_WRITE_TOOLS = new Set([
     'add_items',
@@ -1315,6 +1473,7 @@ const AI_WRITE_TOOLS = new Set([
     'delete_item',
     'set_item_enabled',
     'cleanup_invalid',
+    'set_ai_model',
 ]);
 
 /** 把用户文本中的链接替换为占位符，原文只留在本地映射表，绝不发给 AI。 */
@@ -1403,6 +1562,7 @@ async function callChatCompletions(ctx, ai, messages, { withTools }) {
         const response = await fetchImpl(normalizeChatCompletionsUrl(ai.baseUrl), {
             method: 'POST',
             headers: {
+                ...(ai.headers || {}),
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${ai.apiKey}`,
             },
@@ -1530,6 +1690,12 @@ export async function handleAiOpsMessage(ctx, text) {
         return { text: '🤖 这个操作不在运维范围内，发送 /help 查看可用指令。' };
     }
     await recordOpsAudit(ctx, `ai:intent:${tool}`, 'ok', {});
+    if (tool === 'get_ai_config') return { text: buildAiConfigText(ctx.settings, ctx.env) };
+    if (tool === 'set_ai_model') {
+        const model = typeof args.model === 'string' ? args.model.trim() : '';
+        if (!model) return { text: '❌ 没识别到模型名，用 /ai set model <名称>。' };
+        return requestWriteTool(ctx, 'ai_config_set', { patch: { model }, summary: `修改 AI 模型为 ${model}` });
+    }
     if (READ_TOOLS.has(tool)) {
         return executeReadTool(ctx, tool, {
             page: Number(args.page) || 1,
@@ -1589,6 +1755,7 @@ function opsStatusPayload(settings, env, webhookInfo = null) {
             hasApiKey:
                 config.ai.source === 'env' ? Boolean(config.ai.apiKey) : config.ai.hasStoredKey,
             source: config.ai.source,
+            headerNames: Object.keys(config.ai.headers || {}),
         },
         webhook: webhookInfo
             ? {

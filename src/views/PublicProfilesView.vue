@@ -863,7 +863,7 @@
                 </Motion>
             </section>
 
-            <section v-if="clients.length" class="public-clients">
+            <section v-if="clients.length" id="public-clients" class="public-clients">
                 <h2>{{ t('publicProfiles.clientsTitle') }}</h2>
                 <div class="public-platform-tabs" role="tablist" :aria-label="t('shell.public.client')">
                     <button
@@ -966,18 +966,6 @@
                         {{ t('shell.public.guestbookWrite') }}
                     </GlassButton>
                 </div>
-                <button
-                    type="button"
-                    class="surface-card public-guestbook-entry"
-                    @click="showGuestbook = true"
-                >
-                    <GlassIcon name="message" :size="22" />
-                    <span class="public-guestbook-text">
-                        <strong>{{ t('shell.public.guestbookWrite') }}</strong>
-                        <small>{{ t('shell.public.guestbookHint') }}</small>
-                    </span>
-                    <GlassIcon name="chevronRight" :size="18" />
-                </button>
                 <div v-if="guestbookLoading" class="surface-card public-guestbook-state" role="status">
                     {{ t('shell.public.guestbookLoading') }}
                 </div>
@@ -1006,24 +994,6 @@
                     </li>
                 </ul>
             </section>
-
-            <Motion
-                v-if="firstProfile"
-                as="section"
-                class="glass-regular glass-specular public-cta"
-                v-bind="inView(0)"
-            >
-                <h2>{{ t('shell.public.ctaTitle') }}</h2>
-                <p>{{ t('shell.public.ctaLine') }}</p>
-                <div class="public-cta-actions">
-                    <GlassButton variant="primary" @click="scrollToFaq">
-                        {{ t('shell.public.howToUse') }}
-                    </GlassButton>
-                    <GlassButton v-if="guestbookEnabled" icon="message" @click="showGuestbook = true">
-                        {{ t('publicProfiles.guestbook') }}
-                    </GlassButton>
-                </div>
-            </Motion>
         </template>
 
         <GuestbookModal :show="showGuestbook" :config="guestbookConfig" @close="showGuestbook = false; fetchGuestbook()" />
@@ -1158,7 +1128,7 @@
         .public-hero::before { animation: none !important; }
     }
     @media (max-width: 767px) {
-        .public-hero, .public-cta { padding: var(--card-pad-lg); }
+        .public-hero { padding: var(--card-pad-lg); }
     }
     .public-hero-actions {
         display: flex;
@@ -1180,19 +1150,6 @@
     @media (hover: hover) and (pointer: fine) {
         .public-hero-secondary:hover { background: var(--surface-hover); border-color: var(--text-3); }
     }
-    .public-cta {
-        margin-top: var(--gap-public-section);
-        padding: var(--hero-pad);
-        border-radius: var(--sheet-radius);
-        text-align: center;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: var(--gap-actions);
-    }
-    .public-cta h2 { font-size: clamp(22px, 4vw, 30px); margin: 0; color: var(--text-1); }
-    .public-cta p { margin: 0 0 var(--gap-grid); color: var(--text-2); font-size: var(--body-size); line-height: 1.6; }
-    .public-cta-actions { display: flex; flex-wrap: wrap; gap: var(--gap-actions); justify-content: center; }
     .public-hero :deep(h1) {
         font-size: clamp(30px, 4.5vw, 44px);
         line-height: 1.08;
@@ -1374,6 +1331,12 @@
     .public-faq {
         margin-top: var(--gap-public-section);
     }
+    #public-profiles,
+    #public-clients,
+    #public-faq,
+    #public-guestbook {
+        scroll-margin-top: calc(var(--topbar-h) + 24px);
+    }
     .public-clients h2,
     .public-faq h2 {
         font-size: 20px;
@@ -1534,27 +1497,6 @@
     .public-client-card h3 { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .public-client-desc { font-size: var(--caption-size); line-height: 1.6; color: var(--text-2); }
     .public-clients-more { display: flex; justify-content: center; margin-top: var(--gap-grid); }
-    /* 留言板入口：整行卡片，易发现 */
-    .public-guestbook-entry {
-        width: 100%; margin-top: var(--gap-stack); cursor: pointer; text-align: left;
-        display: flex; align-items: center; gap: 14px;
-        padding: var(--card-pad); border-radius: var(--card-radius);
-        color: var(--text-1); min-height: 72px;
-        transition: transform var(--duration-base) var(--ease-spring), border-color var(--duration-fast) var(--ease-out);
-    }
-    .public-guestbook-entry:active { transform: scale(0.99); }
-    .public-guestbook-entry:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-    @media (hover: hover) and (pointer: fine) {
-        .public-guestbook-entry:hover { transform: translateY(-2px); border-color: var(--border-standard); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-        .public-guestbook-entry, .public-platform-tab { transition: none; }
-        .public-guestbook-entry:hover, .public-guestbook-entry:active,
-        .public-platform-tab:active { transform: none; }
-    }
-    .public-guestbook-text { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-    .public-guestbook-text strong { font-size: var(--body-size); }
-    .public-guestbook-text small { color: var(--text-2); font-size: var(--caption-size); }
 
 
     /* 评论区：底部明确区块，标题+入口+列表/空状态 */
@@ -1562,7 +1504,6 @@
     .public-guestbook-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--gap-grid); flex-wrap: wrap; }
     .public-guestbook-head h2 { margin: 0; }
     .public-guestbook-head p { margin: 4px 0 0; color: var(--text-2); font-size: var(--body-size); }
-    .public-guestbook-section .public-guestbook-entry { margin-top: var(--gap-stack); }
     .public-guestbook-state { margin-top: var(--gap-stack); padding: var(--card-pad); border-radius: var(--card-radius); display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; color: var(--text-2); }
     .public-guestbook-state p { margin: 0; }
     .public-guestbook-list { list-style: none; margin: var(--gap-stack) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--gap-stack); }

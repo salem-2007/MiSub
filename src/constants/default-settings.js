@@ -36,7 +36,7 @@ export const DEFAULT_SETTINGS = {
     // SSRF 防护：默认禁止拉取内网/本机订阅地址，自建内网源可在安全设置开启白名单
     allowPrivateSubscriptionUrls: false,
     // AI 配置（OpenAI 兼容）：apiKey 不回显，置空保存表示不修改
-    aiOps: { enabled: false, baseUrl: '', apiKey: '', model: '' },
+    aiOps: { enabled: false, baseUrl: '', apiKey: '', model: '', headers: {} },
     // TG 机器人运维：管理员 Chat ID 白名单与运维开关（并入通知页 TG 区块）
     telegramAdminChatIds: [],
     telegramOps: { enabled: true, allowCommands: true, allowImport: true, notifyOnChange: false },

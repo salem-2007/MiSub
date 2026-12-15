@@ -177,6 +177,7 @@ export const DEFAULT_SETTINGS = {
         baseUrl: '',
         apiKey: '',
         model: '',
+        headers: {},
     },
     externalApi: {
         enabled: false,

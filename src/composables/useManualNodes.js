@@ -167,6 +167,33 @@ export function useManualNodes(markDirty) {
         markDirty();
     }
 
+    // 重命名：只改 name，URL/凭据不变，稳定指纹（不含名称）与黑名单身份不受影响
+    function renameNode(nodeId, name) {
+        const trimmed = String(name || '').trim().slice(0, 120);
+        if (!trimmed) return false;
+        const node = manualNodes.value.find((n) => n.id === nodeId);
+        if (!node || node.name === trimmed) return false;
+        dataStore.updateSubscription(nodeId, { ...node, name: trimmed });
+        markDirty();
+        return true;
+    }
+    function batchRenameNodes(ids, { prefix = '', suffix = '', find = '', replace = '' } = {}) {
+        let changed = 0;
+        for (const id of ids || []) {
+            const node = manualNodes.value.find((n) => n.id === id);
+            if (!node) continue;
+            let name = String(node.name || '');
+            if (find) name = name.split(find).join(replace);
+            name = `${prefix}${name}${suffix}`.trim().slice(0, 120);
+            if (name && name !== node.name) {
+                dataStore.updateSubscription(id, { ...node, name });
+                changed++;
+            }
+        }
+        if (changed) markDirty();
+        return changed;
+    }
+
     function deleteNode(nodeId) {
         dataStore.removeSubscription(nodeId);
         // 清理组合订阅中对该节点的引用
@@ -666,6 +693,8 @@ export function useManualNodes(markDirty) {
         changeManualNodesPage,
         addNode,
         updateNode,
+        renameNode,
+        batchRenameNodes,
         deleteNode,
         deleteAllNodes,
         addNodesFromBulk,

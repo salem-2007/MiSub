@@ -354,3 +354,46 @@ describe('audit redaction', () => {
         });
     });
 });
+
+import { handleAiCommand, buildAiConfigText, normalizeAiHeaders } from '../../functions/modules/telegram-ops.js';
+
+describe('/ai 配置管理', () => {
+    it('查看配置掩码 Key 与敏感头', () => {
+        const text = buildAiConfigText({ aiOps: { enabled: true, baseUrl: 'https://api.example/v1', apiKey: 'sk-secret-1234', model: 'm1', headers: { 'X-Api-Key': 'hdr-secret-9876', 'User-Agent': 'MiSub' } } }, {});
+        expect(text).toContain('••••1234');
+        expect(text).not.toContain('sk-secret');
+        expect(text).toContain('••••9876');
+        expect(text).toContain('MiSub');
+    });
+    it('normalizeAiHeaders 过滤系统头与非法名', () => {
+        expect(normalizeAiHeaders({ Authorization: 'x', 'Bad Name': 'y', 'X-Ok': 'z' })).toEqual({ 'X-Ok': 'z' });
+    });
+    it('set model 走二次确认并持久化', async () => {
+        const ctx = createCtx({ settings: { aiOps: { enabled: true, baseUrl: 'https://api.example/v1', apiKey: 'k', model: 'old', headers: {} } } });
+        let saved = null;
+        ctx.persistSettings = async (s) => { saved = s; };
+        const pending = await handleAiCommand(ctx, 'set model new-model');
+        expect(pending.reply_markup).toBeTruthy();
+        const consumed = await consumePendingAction(ctx, pending.pendingToken);
+        expect(consumed.ok).toBe(true);
+        await executeWriteTool(ctx, consumed.record.action, consumed.record.args);
+        expect(saved.aiOps.model).toBe('new-model');
+    });
+    it('环境变量优先时拒绝修改', async () => {
+        const ctx = createCtx({ env: { AI_OPS_BASE_URL: 'https://env.example/v1', AI_OPS_API_KEY: 'k', AI_OPS_MODEL: 'm' } });
+        const res = await handleAiCommand(ctx, 'set model x');
+        expect(res.text).toContain('环境变量');
+        expect(res.reply_markup).toBeUndefined();
+    });
+    it('/ai models 调 /v1/models 并带自定义头', async () => {
+        let seenHeaders = null;
+        const ctx = createCtx({
+            settings: { aiOps: { enabled: true, baseUrl: 'https://api.example/v1', apiKey: 'k', model: 'm1', headers: { 'X-Custom': 'yes' } } },
+            fetchImpl: async (url, opts) => { seenHeaders = opts.headers; expect(url).toBe('https://api.example/v1/models'); return { ok: true, json: async () => ({ data: [{ id: 'm1' }, { id: 'm2' }] }) }; },
+        });
+        const res = await handleAiCommand(ctx, 'models');
+        expect(res.text).toContain('m2');
+        expect(seenHeaders['X-Custom']).toBe('yes');
+        expect(seenHeaders.Authorization).toBe('Bearer k');
+    });
+});

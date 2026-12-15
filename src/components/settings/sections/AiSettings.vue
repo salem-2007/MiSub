@@ -24,6 +24,29 @@
             props.settings.aiOps = value;
         },
     });
+    const headerRows = computed({
+        get() {
+            if (!aiOps.value.headers || typeof aiOps.value.headers !== 'object') aiOps.value.headers = {};
+            return Object.entries(aiOps.value.headers).map(([name, value]) => ({ name, value }));
+        },
+        set(rows) {
+            aiOps.value.headers = Object.fromEntries(
+                rows.filter((r) => r.name.trim()).map((r) => [r.name.trim(), r.value])
+            );
+        },
+    });
+    function updateHeader(index, field, value) {
+        const rows = headerRows.value.map((r) => ({ ...r }));
+        rows[index][field] = value;
+        headerRows.value = rows;
+    }
+    function addHeader() {
+        headerRows.value = [...headerRows.value, { name: '', value: '' }];
+    }
+    function removeHeader(index) {
+        headerRows.value = headerRows.value.filter((_, i) => i !== index);
+    }
+    const isSensitive = (name) => /(key|token|secret|auth|cookie|password)/i.test(name || '');
     const keyConfigured = computed(
         () => aiOps.value.apiKeyConfigured === true || aiOps.value.hasApiKey === true
     );
@@ -77,6 +100,35 @@
                 </p>
             </div>
         </div>
+        <div class="ai-headers">
+            <span class="field-label">{{ t('shell.core.aiHeaders') }}</span>
+            <p class="field-hint">{{ t('shell.core.aiHeadersHint') }}</p>
+            <div v-for="(row, index) in headerRows" :key="index" class="ai-header-row">
+                <input
+                    class="field-input ai-mono"
+                    :value="row.name"
+                    :placeholder="t('shell.core.aiHeaderName')"
+                    autocomplete="off"
+                    :disabled="!aiOps.enabled"
+                    @input="updateHeader(index, 'name', $event.target.value)"
+                />
+                <input
+                    class="field-input ai-mono"
+                    :type="isSensitive(row.name) ? 'password' : 'text'"
+                    :value="row.value"
+                    :placeholder="t('shell.core.aiHeaderValue')"
+                    autocomplete="off"
+                    :disabled="!aiOps.enabled"
+                    @input="updateHeader(index, 'value', $event.target.value)"
+                />
+                <button type="button" class="ai-header-remove" :disabled="!aiOps.enabled" @click="removeHeader(index)">
+                    {{ t('shell.core.aiHeaderRemove') }}
+                </button>
+            </div>
+            <button type="button" class="ai-header-add" :disabled="!aiOps.enabled" @click="addHeader">
+                + {{ t('shell.core.aiHeaderAdd') }}
+            </button>
+        </div>
         <p class="ai-privacy"><GlassIcon name="shield" :size="16" /> {{ t('shell.core.aiPrivacy') }}</p>
     </section>
 </template>
@@ -85,6 +137,14 @@
     .ai-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 8px; }
     @media (min-width: 720px) { .ai-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .ai-mono { font-family: var(--font-mono); font-size: 13px; }
+    .ai-headers { margin-top: 16px; display: grid; gap: 8px; }
+    .ai-header-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 8px; align-items: center; }
+    .ai-header-add, .ai-header-remove {
+        min-height: 44px; padding: 8px 14px; border-radius: 999px; cursor: pointer;
+        border: 1px solid var(--border-subtle); background: transparent; color: var(--text-2); font-size: 13px; font-weight: 600;
+    }
+    .ai-header-add { justify-self: start; }
+    .ai-header-add:disabled, .ai-header-remove:disabled { opacity: 0.5; cursor: default; }
     .ai-privacy {
         display: flex; gap: 8px; align-items: flex-start; margin: 16px 0 0; padding: 12px 14px;
         border-radius: var(--radius-lg); background: var(--warning-soft); color: var(--warning);

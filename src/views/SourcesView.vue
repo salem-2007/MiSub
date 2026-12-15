@@ -262,6 +262,20 @@
         selected.value = new Set();
         if (ids.includes(inspectorId.value)) { inspectorId.value = null; drawerOpen.value = false; }
     }
+    const renameTarget = ref(null);
+    const renameValue = ref('');
+    const batchRenameOpen = ref(false);
+    const batchRenameForm = ref({ prefix: '', suffix: '', find: '', replace: '' });
+    function openRename(item) { renameTarget.value = item; renameValue.value = item.name || ''; }
+    function confirmRename() {
+        if (renameTarget.value) nodesApi.renameNode(renameTarget.value.id, renameValue.value);
+        renameTarget.value = null;
+    }
+    function confirmBatchRename() {
+        nodesApi.batchRenameNodes([...selected.value], batchRenameForm.value);
+        batchRenameOpen.value = false;
+        batchRenameForm.value = { prefix: '', suffix: '', find: '', replace: '' };
+    }
     async function batchRefresh() {
         for (const item of selectedItems.value) {
             if (tab.value === 'subscriptions') await subsApi.handleUpdateNodeCount(item.id);
@@ -598,6 +612,7 @@
                         @toggle-enabled="toggleEnabled(item)"
                         @ping="nodesApi.pingNodeId(item.id)"
                         @edit="editOne(item)"
+                        @rename="openRename(item)"
                         @delete="deleteOne(item)"
                         @filter-group="search = $event"
                     />
@@ -740,6 +755,7 @@
                 <p v-if="inspector.lastError" class="field-error">{{ inspector.lastError }}</p>
                 <div class="sources-inspector-actions">
                     <GlassButton icon="sliders" @click="editOne(inspector)">{{ t('shell.core.edit') }}</GlassButton>
+                    <GlassButton v-if="tab === 'nodes'" icon="edit" @click="openRename(inspector)">{{ t('actions.rename') }}</GlassButton>
                     <GlassButton v-if="tab === 'subscriptions'" icon="refresh" @click="subsApi.handleUpdateNodeCount(inspector.id)">{{ t('shell.core.refreshNow') }}</GlassButton>
                     <GlassButton v-else icon="refresh" @click="nodesApi.pingNodeId(inspector.id)">{{ t('shell.core.pingNow') }}</GlassButton>
                     <GlassButton v-if="tab === 'subscriptions'" icon="eye" @click="showPreview = true">{{ t('shell.core.previewNodes') }}</GlassButton>
@@ -767,10 +783,32 @@
             <button type="button" @click="batchSetEnabled(false)">{{ t('shell.core.batchDisable') }}</button>
             <button type="button" @click="batchRefresh">{{ tab === 'subscriptions' ? t('shell.core.batchRefresh') : t('shell.core.batchPing') }}</button>
             <button v-if="tab === 'nodes'" type="button" @click="showBatchGroup = true">{{ t('shell.core.batchMoveGroup') }}</button>
+            <button v-if="tab === 'nodes'" type="button" @click="batchRenameOpen = true">{{ t('actions.rename') }}</button>
             <button type="button" class="sources-batch-danger" @click="batchDelete">{{ t('shell.core.batchDelete') }}</button>
             <button type="button" @click="selected = new Set()">{{ t('shell.core.clearSelection') }}</button>
         </div>
 
+        <GlassSheet :show="Boolean(renameTarget)" side="bottom" :title="t('actions.rename')" @update:show="$event || (renameTarget = null)">
+            <div class="sources-rename">
+                <input v-model="renameValue" class="field-input" :aria-label="t('actions.rename')" @keyup.enter="confirmRename" />
+                <div class="sources-rename-actions">
+                    <GlassButton @click="renameTarget = null">{{ t('actions.cancel') }}</GlassButton>
+                    <GlassButton variant="primary" @click="confirmRename">{{ t('actions.save') }}</GlassButton>
+                </div>
+            </div>
+        </GlassSheet>
+        <GlassSheet :show="batchRenameOpen" side="bottom" :title="t('actions.rename')" @update:show="batchRenameOpen = $event">
+            <div class="sources-rename">
+                <input v-model="batchRenameForm.prefix" class="field-input" placeholder="前缀 prefix" aria-label="prefix" />
+                <input v-model="batchRenameForm.suffix" class="field-input" placeholder="后缀 suffix" aria-label="suffix" />
+                <input v-model="batchRenameForm.find" class="field-input" placeholder="查找 find" aria-label="find" />
+                <input v-model="batchRenameForm.replace" class="field-input" placeholder="替换为 replace" aria-label="replace" />
+                <div class="sources-rename-actions">
+                    <GlassButton @click="batchRenameOpen = false">{{ t('actions.cancel') }}</GlassButton>
+                    <GlassButton variant="primary" @click="confirmBatchRename">{{ t('actions.save') }}</GlassButton>
+                </div>
+            </div>
+        </GlassSheet>
         <AddSourceSheet v-model:show="showAdd" />
         <SubscriptionEditModal v-model:show="showSubModal" :is-new="isNewSub" :editing-subscription="editingSubscription" :persistence-enabled="persistenceEnabled" @confirm="handleSaveSub" />
         <ManualNodeEditModal v-model:show="showNodeModal" :is-new="isNewNode" :editing-node="editingNode" :groups="nodesApi.manualNodeGroups.value" @confirm="handleSaveNode" @input-url="handleUrlInput" />
@@ -862,6 +900,8 @@
     .sources-batch button { min-height: var(--control-h); padding: 8px 12px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--text-1); font-weight: 650; cursor: pointer; font: inherit; }
     .sources-batch button:hover { background: var(--surface-hover); }
     .sources-batch-danger { color: var(--danger); }
+    .sources-rename { display: grid; gap: 10px; padding: 4px 0 8px; }
+    .sources-rename-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
     /* 订阅源卡片网格：与概览指标卡/订阅组卡统一材质、圆角、内边距 */
     .sources-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-grid); }
