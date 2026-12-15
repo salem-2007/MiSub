@@ -2,6 +2,7 @@
     import { computed } from 'vue';
     import { useVirtualScroll } from '@/composables/useVirtualScroll.js';
     import { useI18n } from '../../../../i18n/index.js';
+    import { maskHost } from '../../../nodes/node-intel.js';
 
     const { t } = useI18n();
 
@@ -55,7 +56,7 @@
 
 <template>
     <div
-        class="hidden lg:flex flex-1 overflow-hidden rounded-xl border border-gray-200/70 bg-white shadow-sm dark:border-white/10 dark:bg-white/5"
+        class="surface-card hidden flex-1 overflow-hidden lg:flex"
     >
         <div ref="containerRef" class="h-full overflow-y-auto w-full">
             <div class="w-full px-4 py-3">
@@ -71,18 +72,18 @@
                         >
                             <div
                                 v-if="selectionMode"
-                                class="col-span-1 flex justify-center text-indigo-500"
+                                class="col-span-1 flex justify-center text-[var(--text-2)]"
                             >
-                                Pick
+                                {{ t('nodePreview.pick') }}
                             </div>
                             <div :class="selectionMode ? 'col-span-3' : 'col-span-4'">
-                                Node Name
+                                {{ t('nodePreview.nodeName') }}
                             </div>
-                            <div class="col-span-3 hidden sm:block">Server Address</div>
-                            <div class="col-span-2 hidden md:block text-center">Port</div>
-                            <div class="col-span-1 hidden sm:block text-center">Type</div>
-                            <div class="col-span-1 hidden sm:block text-center">Region</div>
-                            <div class="col-span-1 text-center">Action</div>
+                            <div class="col-span-3 hidden sm:block">{{ t('nodePreview.serverAddress') }}</div>
+                            <div class="col-span-2 hidden md:block text-center">{{ t('nodePreview.port') }}</div>
+                            <div class="col-span-1 hidden sm:block text-center">{{ t('nodePreview.protocol') }}</div>
+                            <div class="col-span-1 hidden sm:block text-center">{{ t('nodePreview.region') }}</div>
+                            <div class="col-span-1 text-center">{{ t('nodePreview.action') }}</div>
                         </div>
                     </div>
 
@@ -96,9 +97,9 @@
                                 v-for="node in visibleItems.items"
                                 :key="`${node.url}_${node._virtualIndex}`"
                                 @click="handleRowClick(node)"
-                                class="group border-b border-gray-50 dark:border-white/5 hover:bg-gray-50/80 dark:hover:bg-indigo-500/5 transition-all"
+                                class="group border-b border-gray-50 dark:border-white/5 hover:bg-gray-50/80 dark:hover:bg-[var(--surface-hover)] transition-all"
                                 :class="{
-                                    'bg-indigo-50/30 dark:bg-indigo-500/10':
+                                    'bg-[var(--surface-hover)]':
                                         selectionMode && selectedUrls.has(node.url),
                                     'cursor-pointer': selectionMode,
                                 }"
@@ -115,8 +116,8 @@
                                             class="w-5 h-5 rounded-lg border-2 flex items-center justify-center transition-all duration-300"
                                             :class="
                                                 selectedUrls.has(node.url)
-                                                    ? 'bg-indigo-600 border-indigo-600 shadow-lg shadow-indigo-500/30 scale-110'
-                                                    : 'border-gray-200 dark:border-gray-700 group-hover:border-indigo-400'
+                                                    ? 'bg-[var(--text-1)] border-[var(--text-1)] scale-110'
+                                                    : 'border-gray-200 dark:border-gray-700 group-hover:border-[var(--border-standard)]'
                                             "
                                         >
                                             <svg
@@ -139,7 +140,7 @@
                                     <!-- 节点名称 -->
                                     <div :class="selectionMode ? 'col-span-3' : 'col-span-4'">
                                         <span
-                                            class="text-sm font-bold text-gray-900 dark:text-white block overflow-hidden group-hover:text-indigo-600 transition-colors"
+                                            class="text-sm font-bold text-gray-900 dark:text-white block overflow-hidden  transition-colors"
                                             :title="parseNodeInfo(node).name"
                                             style="text-overflow: ellipsis; white-space: nowrap"
                                         >
@@ -151,10 +152,10 @@
                                     <div class="col-span-3 hidden sm:block">
                                         <span
                                             class="text-[11px] text-gray-500 dark:text-gray-400 font-mono block overflow-hidden opacity-70 group-hover:opacity-100 transition-opacity"
-                                            :title="parseNodeInfo(node).server"
+                                            :title="maskHost(parseNodeInfo(node).server)"
                                             style="text-overflow: ellipsis; white-space: nowrap"
                                         >
-                                            {{ parseNodeInfo(node).server }}
+                                            {{ maskHost(parseNodeInfo(node).server) }}
                                         </span>
                                     </div>
 
@@ -171,7 +172,7 @@
                                     <!-- 类型 (桌面端) -->
                                     <div class="col-span-1 hidden sm:block flex justify-center">
                                         <span
-                                            class="inline-flex items-center justify-center px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-tighter shadow-sm"
+                                            class="tag-chip uppercase"
                                             :class="getProtocolStyle(parseNodeInfo(node).protocol)"
                                             style="min-width: 64px"
                                         >
@@ -182,7 +183,7 @@
                                     <!-- 地区 (桌面端) -->
                                     <div class="col-span-1 hidden sm:block flex justify-center">
                                         <span
-                                            class="inline-flex items-center justify-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-gray-100 text-gray-600 dark:bg-white/5 dark:text-gray-400"
+                                            class="tag-chip"
                                             style="min-width: 60px"
                                         >
                                             {{ parseNodeInfo(node).region }}
@@ -194,12 +195,12 @@
                                         <button
                                             v-if="!selectionMode"
                                             @click.stop="emit('copy', node, node.url)"
-                                            class="inline-flex items-center justify-center w-8 h-8 rounded text-gray-500 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600 transition-all duration-150 touch-target"
+                                            class="inline-flex h-11 w-11 items-center justify-center rounded-full text-[var(--text-2)] transition-all hover:bg-[var(--surface-hover)] active:scale-95"
                                             :class="{
-                                                'text-green-600 dark:text-green-400 bg-green-50 dark:bg-green-900/20':
+                                                'text-[var(--success)] bg-[var(--success-soft)]':
                                                     copiedNodeId === node.url,
                                             }"
-                                            :aria-label="t('actions.copyNode')"
+                                            :aria-label="t('actions.copyNode')" :title="t('actions.copyNode')"
                                         >
                                             <svg
                                                 v-if="copiedNodeId !== node.url"

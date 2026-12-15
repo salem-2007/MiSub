@@ -45,7 +45,7 @@
             <!-- 关闭按钮 -->
             <button
                 @click="$emit('close')"
-                class="misub-radius-md bg-white dark:bg-gray-800 text-gray-500 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 p-2"
+                class="misub-radius-md bg-white dark:bg-gray-800 text-gray-500 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] p-2"
             >
                 <span class="sr-only">{{ t('common.close') }}</span>
                 <svg class="h-5 w-5" fill="currentColor" viewBox="0 0 20 20">

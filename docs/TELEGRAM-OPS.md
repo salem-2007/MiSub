@@ -1,170 +1,207 @@
-# Telegram 机器人 AI 运维管理
+# Telegram 运维机器人
 
-MiSub 的 Telegram Bot 在原有「推送通知 + 节点导入」基础上增加了运维管理：
-管理员可以在 Telegram 里用指令或自然语言（AI）查看状态、刷新订阅、添加
-订阅/节点、清理失效内容。通知与运维共用同一个 Bot 配置，消息路由分开，
-旧的 TG 推送通知（到期/流量/节点变化/设置更新）不受影响。
+MiSub 的 Telegram Bot 除了推送通知与节点导入，还可以在 Telegram 里完成几乎全部
+日常运维：订阅源、手动节点、订阅组、规则、设置、节点检测、黑名单、备份、
+留言板、日志。入口是 `/menu` 主菜单，也可以直接发指令或说自然语言。
 
-## 1. 创建 Bot（BotFather）
+安全口径：
 
-1. 在 Telegram 打开 [@BotFather](https://t.me/BotFather)，发送 `/newbot`，
-   按提示设置名称与用户名，拿到 **Bot Token**。
+- 只有管理员白名单内的人能操作，非白名单消息一律忽略（只记审计，不回复）。
+- 所有写操作（删除、启停、改规则、改设置、导出备份等）都会先发确认按钮，
+  点「确认执行」才真正执行；确认 5 分钟有效、一次性、绑定操作者本人。
+- 订阅链接、节点链接、Token、Key、服务器地址默认用 Telegram spoiler 打码
+  （点开才显示），可在设置里关闭：`/settings toggle telegramOps.spoilerSensitive`。
+- 改管理员密码、Token 轮换、恢复出厂不在机器人内操作，只提示去网页端。
+- 审计日志不记录链接全文、Token、Key。
+
+## 1. 创建 Bot 与配置
+
+1. 在 Telegram 打开 [@BotFather](https://t.me/BotFather)，`/newbot` 拿到 **Bot Token**。
 2. 给你的 Bot 发一条消息（否则 Bot 无法主动给你发消息）。
-3. 获取自己的 **Chat ID**：给 [@userinfobot](https://t.me/userinfobot) 发消息，
-   或调用 `https://api.telegram.org/bot<Token>/getUpdates` 看 `message.chat.id`。
-   私聊时 Chat ID 等于你的用户 ID。
+3. 获取 **Chat ID**：给 [@userinfobot](https://t.me/userinfobot) 发消息，
+   私聊时 Chat ID 等于用户 ID。也可以先把 Bot 配好后发 `/whoami` 查看
+   （需要先把自己加进白名单或通知 Chat ID）。
 
-## 2. 配置与设置 Webhook
+在 MiSub 设置页 Telegram 区域填写：
 
-在 MiSub 设置页的 Telegram 区域填写（字段名见第 6 节）：
-
-- **Bot Token**：通知 `BotToken` 与推送 `telegram_push_config.bot_token`
-  任一即可，两者共用同一 Bot；都填时推送 token 优先。
+- **Bot Token**：`BotToken` 与 `telegram_push_config.bot_token` 任一即可，
+  都填时推送 token 优先。
 - **Chat ID**（`ChatID`）：通知接收人，同时是运维白名单的默认回落。
-- **Webhook Secret**（`telegram_push_config.webhook_secret`）：自己生成一串
-  随机字符串，Telegram 回调时会在 `X-Telegram-Bot-Api-Secret-Token` 头带上，
-  服务端做常量时间校验；未配置或校验失败的回调会被拒绝。
-- **管理员白名单**（`telegramAdminChatIds`）：见第 3 节。
+- **管理员白名单**（`telegramAdminChatIds`）：数字 ID 数组。为空时回落到
+  `ChatID` + 旧 `allowed_user_ids`。群聊里要求群 Chat ID 与操作者本人
+  都在白名单内，避免群成员误操作。
+- **Webhook Secret**：不用手填。点设置页一键设置 Webhook（或机器人里
+  `/webhook set` 确认后）会自动生成并保存；手动填也可以。
+- 运维开关 `telegramOps`：总开关、指令开关、导入开关、变更通知、
+  敏感打码（默认开）。
 
-设置 Webhook 有两种方式：
+设置 Webhook：设置页一键设置，或机器人里 `/webhook set`（需确认），
+或手动调用
+`https://api.telegram.org/bot<Token>/setWebhook?url=https://你的域名/api/telegram/webhook&secret_token=<Secret>`。
+查看状态：机器人里 `/webhook`、`/version`，或
+`GET /api/telegram/ops/status`（需管理员登录，含诊断提示，不回 Secret/Token）。
 
-- 设置页一键设置：调用 `POST /api/telegram/ops/set-webhook`（需管理员登录），
-  后端用已配置的 Bot Token + Webhook Secret 调用 Telegram `setWebhook`，
-  默认 URL 为当前域名 + `/api/telegram/webhook`，也可传 `{ "url": "https://..." }`。
-- 手动调用：
-  `https://api.telegram.org/bot<Token>/setWebhook?url=https://你的域名/api/telegram/webhook&secret_token=<Webhook Secret>`
+同步指令菜单（输入框旁的 / 菜单）：`/botcommands` 确认后调用 `setMyCommands`。
 
-查看当前状态：`GET /api/telegram/ops/status`（需管理员登录），返回 Bot 是否
-配置、白名单、AI 是否启用（不回 key）、当前 webhook URL（`getWebhookInfo`）。
+## 2. 回复排版口径
 
-## 3. 管理员白名单（安全）
+- **卡片**只用于结构化内容：菜单、列表、详情、状态、规则、设置等。
+  标题行 + 分隔线，键值对齐，次要信息折叠（点开展开）。
+- **列表**每项独立成块：名称一行，节点数/流量条/到期等分行，项间空行；
+  流量 ≥80% 或到期 ≤7 天显示 ⚠️，已过期 ❌。每页 6 个，
+  带上一页/下一页按钮，点编号按钮看详情。
+- **简单回复、二次确认、自然语言短答**保持正常文本，不套卡片。
+- 长内容自动拆分，不超过 Telegram 单条 4096 字符限制。
 
-- 只响应白名单 Chat ID 的消息与按钮回调；**非白名单一律忽略不回**
-  （webhook 仍返回 200，避免 Telegram 重试风暴，也避免暴露 Bot 用途）。
-- 白名单来源：`settings.telegramAdminChatIds`（数字 Chat ID 数组，最多 20 个）。
-  为空时回落到通知 `ChatID` 与旧 `telegram_push_config.allowed_user_ids`，
-  存量用户升级后私聊仍可用；建议显式填写 `telegramAdminChatIds`。
-- 群聊里仅群 Chat ID 在白名单内不够，操作者本人 ID 还须在白名单或旧
-  `allowed_user_ids` 内，防止群成员冒用运维功能。
-- **写操作二次确认**：新增、删除、停用/启用、清理、刷新，以及旧写命令
-  （`/delete`、`/disable`、`/bind`、直贴链接导入、文件导入、删除/切换按钮等）
-  都会先发 inline keyboard「✅ 确认执行 / ❌ 取消」，确认后才执行。
-  确认令牌 5 分钟有效、一次性（防重放）、绑定 chat 与操作者（防伪造回调）。
-- 所有运维操作记审计日志（现有日志系统），日志脱敏：不记 Bot Token、
-  订阅/节点链接全文、AI key。
+## 3. 指令表
 
-## 4. 指令表
+序号说明：新指令按类型编号（订阅源、手动节点、订阅组各自从 1 开始，
+与对应列表一致）；旧指令（第 4 节）序号是订阅+节点混排。
+目标也可以写名称（唯一匹配才执行，多个匹配会提示用序号，不会批量误伤）。
 
-| 指令                   | 说明                                                             | 写操作     |
-| ---------------------- | ---------------------------------------------------------------- | ---------- |
-| `/status`              | 状态概览：订阅/节点/订阅组数、最近刷新、待处理（临期/失败/停用） | 否         |
-| `/subs [页]`           | 订阅源列表：节点数、流量、到期                                   | 否         |
-| `/nodes [页]`          | 手动节点列表                                                     | 否         |
-| `/profiles [页]`       | 订阅组列表                                                       | 否         |
-| `/check [名称/序号]`   | 测活/失效检查（不修改数据）                                      | 否         |
-| `/refresh [名称/序号]` | 刷新订阅（留空刷新全部）                                         | 是，需确认 |
-| `/add <链接>`          | 添加订阅或节点，自动识别（可多行多个）                           | 是，需确认 |
-| `/help`                | 运维 + 旧命令帮助                                                | 否         |
-
-旧命令继续可用：`/list`、`/stats`、`/search`、`/info`、`/copy`、`/sub`、
-`/menu`、`/groups` 等只读命令直接执行；`/delete`、`/enable`、`/disable`、
-`/rename`、`/sort`、`/dup`、`/bind`、`/unbind`、`/import`、`/grename`
-与直贴链接/文件导入走二次确认。长列表自动分页/截断，不超 Telegram
-4096 字符限制；订阅链接只发给白名单管理员本人。
-
-## 5. AI 运维（自然语言）
-
-配置后可直接发自然语言，例如「哪个订阅快到期」「把这个链接加进去
-https://…」「清理失效节点」「刷新机场A」。
-
-### 配置方式（二选一，环境变量优先）
-
-- 环境变量（推荐，key 不进 settings）：`AI_OPS_BASE_URL`、`AI_OPS_API_KEY`、
-  `AI_OPS_MODEL`。三者任一设置即视为启用，须三者齐全才可用。
-- 设置页：`settings.aiOps = { enabled, baseUrl, apiKey, model }`。
-  `apiKey` 只存服务端：`GET /api/settings` 回前端时置空并附 `hasApiKey`；
-  保存时 `apiKey` 置空表示不修改（沿用 WebDAV 密码模式）。
-
-接口需为 OpenAI 兼容的 `POST {baseUrl}/chat/completions`
-（`baseUrl` 填到 `/v1` 即可，如 `https://api.openai.com/v1`）。
-优先使用 function/tool calling；接口不支持 tools 时自动回落 JSON 意图解析。
-
-### 安全与隐私
-
-- **消息会发送到你配置的 AI 接口**，请只配置你信任的服务商。
-- 发给 AI 的上下文脱敏：只有订阅名称、流量、到期、节点数等元数据，
-  不含订阅/节点链接全文、Bot Token、密码、AI key。你消息里的链接在
-  发送前替换为 `{{LINK_1}}` 占位符，工具执行时在本地还原，
-  AI 看不到也无法编造链接。
-- AI 只做意图解析与工具编排：只读工具直接执行，写工具（添加/刷新/删除/
-  停用/清理）走与指令层相同的二次确认，AI 不能绕过确认删改数据。
-- 系统提示限定运维范围，无关请求会被拒绝；AI 超时/报错时降级提示改用指令。
-- 未配置 AI 时指令层照常可用，非指令消息会提示可配置 AI。
-
-## 6. 设置页对接字段与接口
-
-settings 新增字段（旧字段 `BotToken` / `ChatID` / `telegram_push_config`
-不变）：
-
-```jsonc
-{
-    "telegramAdminChatIds": ["111111111"], // 管理员 Chat ID 数组，可空（回落 ChatID/旧白名单）
-    "telegramOps": {
-        // 运维开关，缺失按此默认值
-        "enabled": true, // 关=忽略全部运维消息/回调（通知不受影响）
-        "allowCommands": true, // 关=禁用指令与自然语言运维（直贴导入仍可）
-        "allowImport": true, // 关=禁用 /add、/import、直贴/文件导入、AI 添加
-        "notifyOnChange": false, // 开=确认执行的变更推送到通知 ChatID（与操作 chat 不同时）
-    },
-    "aiOps": {
-        "enabled": false,
-        "baseUrl": "https://api.openai.com/v1",
-        "apiKey": "", // 回前端恒为空；保存置空=不修改
-        "hasApiKey": true, // 服务端派生，只读，保存时忽略
-        "model": "gpt-4o-mini",
-    },
-}
-```
-
-接口（均需管理员登录；POST 由全局 CSRF Origin 中间件校验）：
-
-| 接口                                 | 说明                                  | 返回                                                                                                                                                                                                                                                                                                                          |
-| ------------------------------------ | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/telegram/ops/status`       | 运维状态                              | `{ success, data: { botConfigured, webhookSecretConfigured, adminChatIds, adminChatIdsSource: "settings"\|"fallback", notificationChatId, ai: { enabled, configured, baseUrl, model, hasApiKey, source: "env"\|"settings" }, webhook: { url, pendingUpdateCount, lastErrorMessage, lastErrorDate } \| null, webhookError } }` |
-| `POST /api/telegram/ops/set-webhook` | 一键设置 webhook，body 可选 `{ url }` | `{ success, message, data: { webhookUrl, ...同上状态 } }`；未配 Bot Token/Secret 返回 400                                                                                                                                                                                                                                     |
-| `POST /api/telegram/webhook`         | Telegram 回调（公开，secret 校验）    | 非白名单静默 200                                                                                                                                                                                                                                                                                                              |
-
-注意：`ai.source === "env"` 时 `baseUrl`/`model` 回空（环境变量配置不回显），
-设置页应提示「已通过环境变量配置」并禁用编辑。
-
-## 7. 兼容说明
-
-- 旧 TG 推送通知（`BotToken` + `ChatID`）逻辑未改动，继续发送到期、流量、
-  节点变化、Cron 摘要与设置更新通知。
-- 旧推送 Bot 配置（`telegram_push_config`）继续有效：`bot_token` 未填时
-  回落通知 `BotToken`，`allowed_user_ids` 作为白名单回落的一部分。
-- 行为变化：非白名单消息由「回复无权限」改为静默忽略；旧写命令与直贴
-  导入新增二次确认；`allow_all_users` 不再放行非管理员（运维安全要求）。
-- 备份导出不含 AI key 与 TG 凭据；恢复默认不覆盖 `telegramAdminChatIds`、
-  `aiOps`、`telegram_push_config`（与 Token 类字段同级保护）。
-
-## 8. TG 内管理 AI 配置（/ai）
-
-仅管理员白名单可用，写操作走 inline 二次确认，审计脱敏（Key/敏感头不进日志）。
+### 菜单与状态
 
 | 指令 | 说明 |
 | --- | --- |
-| `/ai` | 查看当前配置：启用状态、Base URL、模型、Key 掩码（末 4 位）、自定义请求头（敏感值掩码） |
-| `/ai set base <URL>` | 修改 Base URL（需确认） |
-| `/ai set key <Key>` | 修改 API Key（需确认；确认后请删除发送 Key 的原消息） |
-| `/ai set model <名称>` | 修改模型（需确认；也可自然语言「把模型换成 xxx」） |
-| `/ai set enabled on\|off` | 启用/停用 AI 运维（需确认） |
-| `/ai header set <名称> <值>` | 增改自定义请求头，如 `User-Agent`、`X-xxx`（需确认） |
-| `/ai header del <名称>` | 删除请求头（需确认） |
-| `/ai test` | 测试连接（调 `/v1/models`，报告当前模型是否可用） |
-| `/ai models` | 列出可用模型 |
+| `/start` `/menu` | 主菜单（全部入口按钮） |
+| `/help [分类]` | 帮助；分类：menu/subs/nodes/profiles/rules/inspect/settings/data/ai/legacy |
+| `/status`（别名 `/stats`） | 状态卡片：数量、流量/到期预警 |
+| `/alerts` | 流量/到期/刷新失败预警 |
+| `/expiring [天数]` | 多少天内到期（默认 30） |
+| `/version` | 版本、存储、Bot/Webhook/白名单/AI 状态 |
+| `/whoami` `/ping` | 我的 Chat ID、用户 ID、白名单与 AI 状态 |
+| `/webhook [set]` | 查看 Webhook 状态；`set` 重新设置（需确认，Secret 自动生成） |
+| `/botcommands` | 同步 BotFather 指令菜单（需确认） |
 
-配置存 `settings.aiOps`（含 `headers` 对象，旧数据无此字段时自动补空对象）。
-`Authorization` / `Content-Type` 等系统头不能自定义，AI 请求时自定义头与系统头合并发送。
-环境变量 `AI_OPS_BASE_URL` / `AI_OPS_API_KEY` / `AI_OPS_MODEL` / `AI_OPS_HEADERS`（JSON 对象）
-优先：环境变量配置时 TG 内拒绝修改并提示去平台改。设置页 AI 配置同步提供请求头编辑。
+### 订阅源 / 手动节点 / 订阅组
+
+| 指令 | 说明 |
+| --- | --- |
+| `/subs [页]` | 订阅源卡片列表（每页 6 个，流量条+到期+预警） |
+| `/subs <序号\|名称>` | 详情卡片（链接打码） |
+| `/subs refresh [目标]` | 刷新订阅（无目标=全部，需确认） |
+| `/subs check [目标]` | 测活（不改数据） |
+| `/subs enable\|disable\|delete <目标>` | 启停/删除（需确认） |
+| `/subs rename <序号> <新名>` | 重命名（需确认） |
+| `/subs add <链接>` | 添加订阅（需确认） |
+| `/subs search <词>` | 在订阅源里搜索 |
+| `/nodes ...` | 同上，对象为手动节点（check=延迟/IP 检测） |
+| `/profiles [页]` | 订阅组卡片列表（全部，含私有） |
+| `/profiles <序号\|名称>` `/profile <目标>` | 订阅组详情 |
+| `/profiles create <名称>` | 新建订阅组（需确认） |
+| `/profiles enable\|disable\|public\|private\|delete <目标>` | 启停/公开性/删除（需确认） |
+| `/profiles rename <序号> <新名>` | 重命名（需确认） |
+| `/sub [目标] [格式]` | 复制订阅组链接（打码，只发白名单本人）；格式 clash/singbox/surge/loon/quanx/egern/base64/v2ray/shadowrocket |
+| `/profiles qr <目标>` | 订阅组链接二维码图片（本地生成，不经第三方） |
+| `/detail sub\|node\|profile <目标>` | 详情卡片 |
+| `/search <词>` | 跨订阅源/节点/订阅组搜索 |
+| `/add <链接...>` | 添加订阅或节点（可多行，需确认） |
+| `/refresh [目标]` | 刷新订阅（需确认） |
+| `/check [目标]` | 订阅测活 |
+| `/cleanup` | 清理重复/过期/失效（需确认） |
+
+直接把订阅/节点链接发给机器人（或发 .txt/.json/.yaml 文件）也会走导入确认；
+图片不能导入，会明确提示。文件上限 5MB。
+
+### 检测与黑名单
+
+| 指令 | 说明 |
+| --- | --- |
+| `/inspect [目标]` | 节点延迟 + 入口 IP 质量检测（最多 12 个） |
+| `/inspect ip` / `/inspect latency` | 只测 IP 质量 / 只测延迟 |
+| `/inspect summary` | 已有检测结果摘要 |
+| `/blacklist [页]` | 黑名单列表（服务器打码） |
+| `/blacklist restore <序号\|all>` | 恢复黑名单节点（需确认） |
+| `/blacklist add <节点序号\|名称>` | 手动节点加入黑名单（需确认） |
+
+### 规则管理
+
+作用域：`global`（全局默认）、`profile:<序号或名称>`（订阅组）、
+`sub:<序号或名称>`（订阅源）。作用域可写在动作前或后，如
+`/rules profile:1 add-dedup` 与 `/rules add-dedup profile:1` 等价。
+
+| 指令 | 说明 |
+| --- | --- |
+| `/rules [作用域]` | 查看操作符链（筛选/重命名/排序/去重/脚本） |
+| `/rules toggle [作用域] <序号>` | 启停某条操作符（需确认） |
+| `/rules del [作用域] <序号>` | 删除操作符（需确认） |
+| `/rules move [作用域] <序号> up\|down` | 调整顺序（需确认） |
+| `/rules add-filter [作用域] include\|exclude <正则>` | 加筛选规则（需确认，正则会校验） |
+| `/rules add-rename [作用域] <正则> -> <替换>` | 加重命名规则（需确认） |
+| `/rules add-sort [作用域]` / `add-dedup` | 加排序/去重操作符（需确认） |
+| `/rules level none\|base\|std\|full` | 全局规则档位（需确认） |
+| `/rules clash [on\|off]` | Clash 分流组开关列表 / 增强总开关 |
+| `/rules group <组名> enable\|disable\|default` | 单个分流组状态（需确认） |
+| `/rules custom [prepend\|append]` | 查看 Clash 自定义规则 |
+| `/rules custom add prepend\|append <规则行>` | 添加自定义规则（需确认） |
+| `/rules custom del prepend\|append <序号>` | 删除自定义规则（需确认） |
+
+### 设置
+
+| 指令 | 说明 |
+| --- | --- |
+| `/settings` | 设置总览卡片（密钥只显示掩码） |
+| `/settings basic\|public\|convert\|notify\|telegram\|ai\|inspect` | 分区查看：基础/公开页/转换/通知/Telegram/AI/节点检测 |
+| `/settings set <路径> <值>` | 修改设置（需确认），如 `/settings set FileName 我的订阅` |
+| `/settings toggle <路径>` | 布尔开关取反（需确认），如 `/settings toggle telegramOps.spoilerSensitive` |
+
+受保护项不在机器人接入，只提示去网页端：管理员密码、`mytoken`、
+`profileToken`、Bot Token、通知 Chat ID、恢复出厂。
+
+### AI 配置与自然语言
+
+| 指令 | 说明 |
+| --- | --- |
+| `/ai` | AI 配置卡片（Key 掩码、请求头） |
+| `/ai set base\|key\|model <值>` | 修改 Base URL / Key / 模型（需确认） |
+| `/ai set enabled on\|off` | 启停 AI（需确认） |
+| `/ai header set <名称> <值>` / `header del <名称>` | 自定义请求头（需确认） |
+| `/ai test` / `/ai models` | 测试连接 / 列模型 |
+
+环境变量 `AI_OPS_BASE_URL` / `AI_OPS_API_KEY` / `AI_OPS_MODEL` 优先于
+设置页配置，此时机器人内不可改 AI 配置。Base URL 填到 `/v1` 即可，
+OpenAI 兼容接口均可（支持 tools 的走工具调用，不支持的自动回落 JSON 意图）。
+
+自然语言与指令同等能力，写操作同样二次确认。没配置 AI 时常用说法也能
+本地识别，例如：「状态」「哪个订阅快到期」「刷新全部」「清理失效节点」
+「黑名单」「导出备份」「删除节点 HK-Node」。配置 AI 后理解更完整。
+发给 AI 的内容已脱敏：链接换成占位符，Token/Key/服务器凭据不外发；
+AI 也不能通过自然语言改密钥类设置。
+
+### 数据：备份 / 留言 / 日志
+
+| 指令 | 说明 |
+| --- | --- |
+| `/backup` | 导出备份文件（需确认，JSON 文件发送，含订阅/节点链接，注意保管） |
+| `/backup full` | 数据 + 脱敏设置 |
+| `/backup status` | WebDAV 备份状态（不显示密码） |
+| `/guestbook [页\|pending]` | 留言板列表 / 待审核 |
+| `/guestbook show\|hide\|delete <序号>` | 显示/隐藏/删除留言（需确认） |
+| `/guestbook reply <序号> <内容>` | 回复留言（需确认，自动显示） |
+| `/logs [页\|关键词]` | 系统/审计日志 |
+| `/logs clear` | 清空日志（需确认） |
+| `/history [页]` | 订阅刷新历史（节点增减、黑名单过滤） |
+
+## 4. 旧指令（仍可用）
+
+`/list`（节点/机场选择器）、`/stats`、`/info <序号>`、`/search <词>`、
+`/enable`、`/disable`、`/rename <序号> <名>`、`/delete <序号>`、
+`/sort name|protocol|time|status`、`/dup`、`/copy <序号>`、`/export [url]`、
+`/bind`、`/unbind`、`/groups [node|sub]`、`/grename <旧组> <新组>`、
+`/import <链接或 Base64>`。旧指令序号为订阅+节点混排，写操作同样走二次确认。
+
+## 5. 故障排查
+
+机器人没反应时按顺序查：
+
+1. **Webhook 没设或 Secret 不对**：`/webhook` 看状态；未配置 Secret 时
+   回调会被拒绝，点一键设置或 `/webhook set` 会自动生成。
+2. **不在白名单**：非白名单消息会被静默忽略。确认 `telegramAdminChatIds`
+   里有你的数字 ID（或通知 Chat ID 是你）；群聊还要把群 ID 加进去。
+3. **运维开关关了**：`/version` 看总开关/指令开关/导入开关。
+4. **AI 不回**：`/ai` 看配置，`/ai test` 测连接；报错会带 HTTP 状态，
+   常见原因是 Base URL 没填到 `/v1`、模型名不对、Key 失效、缺请求头。
+   没配 AI 时先用指令或常用说法。
+5. **操作失败**：机器人会明确回复失败原因（不再静默）；`/logs` 看审计与错误。
+6. 设置页 `GET /api/telegram/ops/status` 有诊断列表（Bot/Secret/白名单/
+   Webhook 最近投递错误），不回任何密钥。

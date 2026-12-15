@@ -57,6 +57,17 @@ export const DEFAULT_SETTINGS = {
         prependGroupName: false,
     },
     defaultOperators: [], // 新版操作符链式处理 (New Unified Pipeline)
+    // Clash/Mihomo 输出增强（默认关；与前端 default-settings 对齐，
+    // 旧设置缺失时后端也能拿到完整形状）
+    clashEnhance: {
+        enabled: false,
+        groups: { enable: [], disable: [] },
+        dnsPreset: '',
+        chainGroups: [],
+        listeners: [],
+        customRules: { prepend: [], append: [] },
+    },
+    customDnsOverride: '',
     regionOverrides: [], // 自定义节点地区覆盖规则：{ pattern, region, flags }
     // @deprecated 使用 defaultOperators 代替
     defaultNodeTransform: {
@@ -170,6 +181,7 @@ export const DEFAULT_SETTINGS = {
         allowCommands: true,
         allowImport: true,
         notifyOnChange: false,
+        spoilerSensitive: true,
     },
     // AI 运维（自然语言）：apiKey 只存服务端，回前端置空；环境变量 AI_OPS_* 优先
     aiOps: {

@@ -1,5 +1,6 @@
 <script setup>
     import { useI18n } from '../../../../i18n/index.js';
+    import { maskHost } from '../../../nodes/node-intel.js';
 
     const { t } = useI18n();
     const props = defineProps({
@@ -47,9 +48,9 @@
                 v-for="(node, index) in nodes"
                 :key="`${node.url}_${index}`"
                 @click="handleCardClick(node)"
-                class="flex items-center justify-between rounded-2xl border border-gray-100 bg-white p-4 shadow-sm transition-all active:scale-[0.98] dark:border-white/5 dark:bg-white/5"
+                class="surface-card flex items-center justify-between gap-3 p-4 transition-all active:scale-[0.98]"
                 :class="{
-                    'bg-indigo-50/50 ring-2 ring-indigo-500/20 dark:bg-indigo-500/10':
+                    'ring-2 ring-[var(--accent)]':
                         selectionMode && selectedUrls.has(node.url),
                     'cursor-pointer': selectionMode,
                 }"
@@ -62,8 +63,8 @@
                             class="w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all duration-300"
                             :class="
                                 selectedUrls.has(node.url)
-                                    ? 'bg-indigo-600 border-indigo-600 shadow-lg shadow-indigo-500/30'
-                                    : 'border-gray-200 dark:border-gray-700'
+                                    ? 'bg-[var(--text-1)] border-[var(--text-1)]'
+                                    : 'border-[var(--border-standard)]'
                             "
                         >
                             <svg
@@ -84,36 +85,37 @@
                     </div>
 
                     <div class="flex flex-col min-w-0">
-                        <h4 class="truncate text-sm font-black text-gray-900 dark:text-white mb-1">
+                        <h4 class="mb-1 truncate text-sm font-bold text-[var(--text-1)]">
                             {{ parseNodeInfo(node).name }}
                         </h4>
                         <div class="flex items-center gap-2">
                             <span
-                                class="text-[9px] px-1.5 py-0.5 rounded-full uppercase font-black"
+                                class="tag-chip shrink-0 uppercase"
                                 :class="getProtocolStyle(parseNodeInfo(node).protocol)"
                             >
                                 {{ parseNodeInfo(node).protocol }}
                             </span>
                             <span
-                                class="truncate text-[10px] text-gray-500 dark:text-gray-400 font-mono tracking-tighter uppercase"
+                                class="min-w-0 truncate text-xs text-[var(--text-2)] font-mono"
+                                :title="`${maskHost(parseNodeInfo(node).server)}:${parseNodeInfo(node).port}`"
                             >
-                                {{ parseNodeInfo(node).server.split('.').slice(-2).join('.') }} :
-                                {{ parseNodeInfo(node).port }}
+                                {{ maskHost(parseNodeInfo(node).server) }}:{{ parseNodeInfo(node).port }}
                             </span>
                         </div>
                     </div>
                 </div>
 
+                <span v-if="node.latency != null" class="tag-chip shrink-0">{{ node.latency }}ms</span>
                 <!-- 右侧：操作按钮 -->
                 <button
                     v-if="!selectionMode"
                     @click.stop="emit('copy', node, node.url)"
-                    class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-gray-50 text-gray-500 dark:text-gray-400 transition-all active:bg-indigo-600 active:text-white dark:bg-white/5"
+                    class="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full bg-[var(--surface-hover)] text-[var(--text-2)] transition-all active:scale-95"
                     :class="{
-                        'text-emerald-500 bg-emerald-50 dark:bg-emerald-500/10':
+                        'text-[var(--success)] bg-[var(--success-soft)]':
                             copiedNodeId === node.url,
                     }"
-                    :aria-label="t('actions.copyNode')"
+                    :aria-label="t('actions.copyNode')" :title="t('actions.copyNode')"
                 >
                     <svg
                         v-if="copiedNodeId !== node.url"
@@ -153,12 +155,12 @@
                 v-for="(node, index) in nodes"
                 :key="`${node.url}_${index}`"
                 @click="handleCardClick(node)"
-                class="relative bg-white dark:bg-gray-800 rounded-3xl border border-gray-100 dark:border-white/5 p-6 group transition-all duration-500"
+                class="surface-card group relative p-5 transition-all"
                 :class="[
                     selectionMode ? 'cursor-pointer' : '',
                     selectionMode && selectedUrls.has(node.url)
-                        ? 'ring-2 ring-indigo-500 border-transparent bg-indigo-50/30 dark:bg-indigo-500/10'
-                        : 'hover:shadow-2xl hover:translate-y-[-4px] hover:border-indigo-100 dark:hover:border-indigo-500/30 shadow-sm',
+                        ? 'ring-2 ring-[var(--accent)]'
+                        : 'hover:-translate-y-0.5',
                 ]"
             >
                 <!-- Selection Badge -->
@@ -167,8 +169,8 @@
                         class="w-6 h-6 rounded-full flex items-center justify-center transition-all"
                         :class="
                             selectedUrls.has(node.url)
-                                ? 'bg-indigo-600'
-                                : 'bg-gray-100 dark:bg-gray-700'
+                                ? 'bg-[var(--text-1)]'
+                                : 'bg-[var(--surface-hover)]'
                         "
                     >
                         <svg
@@ -193,39 +195,40 @@
                     <div class="flex items-start justify-between gap-3 mb-4">
                         <div class="min-w-0 flex-1">
                             <h4
-                                class="text-base font-bold text-gray-900 dark:text-white truncate group-hover:text-indigo-600 transition-colors"
+                                class="truncate text-base font-bold text-[var(--text-1)]"
                             >
                                 {{ parseNodeInfo(node).name }}
                             </h4>
                             <div class="flex flex-wrap gap-2 mt-2">
                                 <span
-                                    class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[9px] font-black tracking-[0.1em] uppercase shadow-sm"
+                                    class="tag-chip uppercase"
                                     :class="getProtocolStyle(parseNodeInfo(node).protocol)"
                                 >
                                     {{ parseNodeInfo(node).protocol }}
                                 </span>
                                 <span
-                                    class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[9px] font-bold bg-gray-50 text-gray-500 dark:bg-white/5 dark:text-gray-400"
+                                    class="tag-chip"
                                 >
-                                    {{ parseNodeInfo(node).region || 'UNKNOWN' }}
+                                    {{ parseNodeInfo(node).region || t('nodePreview.unknownRegion') }}
                                 </span>
                             </div>
                         </div>
                     </div>
 
                     <!-- 服务器信息 (Bento Style) -->
-                    <div class="mt-auto pt-4 border-t border-gray-100 dark:border-gray-700/50">
+                    <div class="mt-auto border-t border-[var(--border-subtle)] pt-4">
                         <div class="flex items-center justify-between">
                             <div class="min-w-0">
                                 <div
-                                    class="text-[11px] text-gray-500 dark:text-gray-400 mb-0.5 font-medium uppercase tracking-tighter"
+                                    class="field-label"
                                 >
-                                    Endpoint
+                                    {{ t('nodePreview.endpoint') }}
                                 </div>
                                 <div
-                                    class="text-xs font-mono text-gray-600 dark:text-gray-300 truncate"
+                                    class="truncate text-xs font-mono text-[var(--text-2)]"
+                                    :title="`${maskHost(parseNodeInfo(node).server)}:${parseNodeInfo(node).port}`"
                                 >
-                                    {{ parseNodeInfo(node).server }}:{{ parseNodeInfo(node).port }}
+                                    {{ maskHost(parseNodeInfo(node).server) }}:{{ parseNodeInfo(node).port }}
                                 </div>
                             </div>
 
@@ -233,12 +236,12 @@
                             <button
                                 v-if="!selectionMode"
                                 @click.stop="emit('copy', node, node.url)"
-                                class="opacity-0 group-hover:opacity-100 p-2 rounded-xl bg-gray-100 dark:bg-gray-700 hover:bg-indigo-600 hover:text-white transition-all transform scale-90 group-hover:scale-100"
+                                class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--surface-hover)] text-[var(--text-2)] transition-all active:scale-95"
                                 :class="{
-                                    'opacity-100 bg-green-500 text-white':
+                                    'bg-[var(--success-soft)] text-[var(--success)]':
                                         copiedNodeId === node.url,
                                 }"
-                                :aria-label="t('actions.copyNode')"
+                                :aria-label="t('actions.copyNode')" :title="t('actions.copyNode')"
                             >
                                 <svg
                                     v-if="copiedNodeId !== node.url"

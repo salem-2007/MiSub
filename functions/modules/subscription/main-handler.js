@@ -300,6 +300,48 @@ function countSubscriptionNodes(nodeList, prependedContent = '') {
     return lines.length;
 }
 
+/**
+ * URL 参数里会改变节点列表本身的覆盖项（include/exclude/rename/emoji）。
+ * 这类请求不能读聚合缓存（否则参数被静默忽略），也不能写聚合缓存
+ * （否则过滤/重命名后的列表会污染后续所有正常请求）。
+ */
+export function hasUrlNodeOverrides(searchParams) {
+    if (!searchParams || typeof searchParams.get !== 'function') return false;
+    return Boolean(
+        searchParams.get('include') ||
+        searchParams.get('exclude') ||
+        searchParams.get('rename') ||
+        searchParams.get('emoji')
+    );
+}
+
+/**
+ * 聚合缓存的规则指纹：算子链/include/exclude/nodeTransform 任一变化，
+ * 旧缓存立即失效。不能只依赖保存路径主动清缓存——外部 API/TG 等
+ * 写入路径漏清时，用户改了规则订阅输出却不变（「规则不行」）。
+ */
+export function buildRulesCacheFingerprint(profile, config = {}) {
+    const payload = JSON.stringify([
+        profile?.operators || [],
+        config.defaultOperators || [],
+        profile?.include || '',
+        profile?.exclude || '',
+        config.include || '',
+        config.exclude || '',
+        resolveEffectiveNodeTransform(profile, config),
+        config.enableFlagEmoji !== false,
+        config.defaultPrefixSettings || {},
+        profile?.prefixSettings || {},
+    ]);
+    // FNV-1a 32bit，足够区分配置变化，不把整份规则存进缓存条目
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < payload.length; i++) {
+        hash ^= payload.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(36);
+}
+
 export function resolveTemplateUrl(mode, value, fallbackUrl = '') {
     const normalizedMode = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
     const normalizedValue = typeof value === 'string' ? value.trim() : '';
@@ -995,10 +1037,14 @@ export async function handleMisubRequest(context) {
     );
 
     // 检查是否强制刷新（通过 URL 参数）
+    // URL 节点覆盖参数（include/exclude/rename/emoji）必须绕过聚合缓存，
+    // 且其结果不能写回缓存污染正常请求。
+    const urlNodeOverrides = hasUrlNodeOverrides(url.searchParams);
     const forceRefresh =
         url.searchParams.has('refresh') ||
         url.searchParams.has('nocache') ||
-        url.searchParams.has('debug');
+        url.searchParams.has('debug') ||
+        urlNodeOverrides;
 
     // 定义刷新函数（用于后台刷新）
     const refreshNodes = async (isBackground = false) => {
@@ -1146,9 +1192,14 @@ export async function handleMisubRequest(context) {
             // 持久化模式不在聚合缓存写入结果：下一次请求必须重新读 D1 快照。
             return freshNodes;
         }
+        if (urlNodeOverrides) {
+            // URL 覆盖参数的结果只服务本次请求，不写聚合缓存
+            return freshNodes;
+        }
         if (!stats?.sourceCount || stats.upstreamSuccessCount > 0) {
             const cacheSaved = await setCache(storageAdapter, cacheKey, freshNodes, sourceNames, {
                 trafficNodes: config.enableTrafficNode === true,
+                rules: buildRulesCacheFingerprint(currentProfile, config),
             });
             const freshNodeCount = freshNodes.split('\n').filter((line) => line.trim()).length;
             const existingCache = cacheSaved ? null : await storageAdapter.get(cacheKey);
@@ -1211,8 +1262,12 @@ export async function handleMisubRequest(context) {
         context,
         targetMisubsCount: targetMisubs.length,
         expectedNodeCount: expectedRemoteNodeCount,
-        // 让聚合缓存按「是否注入伪节点」区分，开关一变旧缓存立即失效。
-        cacheFlags: { trafficNodes: config.enableTrafficNode === true },
+        // 让聚合缓存按「是否注入伪节点 + 规则指纹」区分，
+        // 规则一改旧缓存立即失效，不依赖保存路径主动清缓存。
+        cacheFlags: {
+            trafficNodes: config.enableTrafficNode === true,
+            rules: buildRulesCacheFingerprint(currentProfile, config),
+        },
     });
 
     console.log(`[MiSub Nodes] Count/Length: ${combinedNodeList ? combinedNodeList.length : 0}`);

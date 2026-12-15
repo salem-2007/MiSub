@@ -74,27 +74,27 @@
 <template>
     <!-- 响应式网格布局 -->
     <div
-        class="rounded-2xl border border-gray-100 bg-white/40 p-4 shadow-sm backdrop-blur-sm dark:border-white/5 dark:bg-gray-900/20 sm:p-6 mb-2"
+        class="surface-card core-panel mb-2"
     >
         <div class="flex flex-col gap-4 lg:grid lg:grid-cols-4 lg:items-end sm:gap-6">
             <!-- 搜索 (移动端置顶) -->
             <div class="w-full">
                 <label
-                    class="block text-[10px] uppercase font-black text-gray-500 dark:text-gray-400 mb-2 tracking-widest pl-1"
+                    class="field-label"
                 >
-                    Node Search
+                    {{ t('nodePreview.searchTitle') }}
                 </label>
                 <div class="flex gap-2">
                     <div class="relative flex-1 group">
                         <input
                             v-model="searchModel"
                             type="text"
-                            placeholder="Search nodes..."
-                            class="w-full rounded-1.5xl border border-gray-100 bg-white/50 px-4 py-2.5 pr-10 text-sm text-gray-900 placeholder-gray-400 focus:border-indigo-500 focus-visible:ring-4 focus-visible:ring-indigo-500/10 dark:border-white/5 dark:bg-gray-800/50 dark:text-white transition-all shadow-sm"
+                            :placeholder="t('nodePreview.searchPlaceholder')"
+                            class="field-input pr-10"
                             :aria-label="t('nodePreview.searchLabel')"
                         />
                         <div
-                            class="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none transition-colors group-focus-within:text-indigo-500 text-gray-500 dark:text-gray-400"
+                            class="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none transition-colors group-focus-within:text-[var(--text-1)] text-[var(--text-3)]"
                         >
                             <svg
                                 class="w-4 h-4"
@@ -118,8 +118,8 @@
                         @click="emit('update:showProcessed', !showProcessed)"
                         :class="
                             showProcessed
-                                ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20'
-                                : 'bg-gray-100 dark:bg-gray-700/50 text-gray-500 dark:text-gray-400 border-transparent'
+                                ? 'bg-[var(--text-1)] text-[var(--surface-1)]'
+                                : 'bg-[var(--surface-hover)] text-[var(--text-2)] border-transparent'
                         "
                         class="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-1.5xl transition-all hover:scale-105 active:scale-95 lg:hidden"
                         :aria-label="t('nodePreview.toggleProcessed')"
@@ -161,15 +161,15 @@
                 <!-- 协议筛选 -->
                 <div>
                     <label
-                        class="block text-[10px] uppercase font-black text-gray-500 dark:text-gray-400 mb-2 tracking-widest pl-1"
+                        class="field-label"
                     >
-                        Type
+                        {{ t('nodePreview.protocol') }}
                     </label>
                     <select
                         v-model="protocolModel"
-                        class="w-full rounded-1.5xl border border-gray-100 bg-white/50 px-4 py-2.5 text-sm text-gray-900 focus:border-indigo-500 focus-visible:ring-4 focus-visible:ring-indigo-500/10 dark:border-white/5 dark:bg-gray-800/50 dark:text-white transition-all shadow-sm appearance-none"
+                        class="field-select"
                     >
-                        <option value="all">ALL PROTOCOLS</option>
+                        <option value="all">{{ t('nodePreview.allProtocols') }}</option>
                         <option
                             v-for="protocol in availableProtocols"
                             :key="protocol"
@@ -183,15 +183,15 @@
                 <!-- 地区筛选 -->
                 <div>
                     <label
-                        class="block text-[10px] uppercase font-black text-gray-500 dark:text-gray-400 mb-2 tracking-widest pl-1"
+                        class="field-label"
                     >
-                        Region
+                        {{ t('nodePreview.region') }}
                     </label>
                     <select
                         v-model="regionModel"
-                        class="w-full rounded-1.5xl border border-gray-100 bg-white/50 px-4 py-2.5 text-sm text-gray-900 focus:border-indigo-500 focus-visible:ring-4 focus-visible:ring-indigo-500/10 dark:border-white/5 dark:bg-gray-800/50 dark:text-white transition-all shadow-sm appearance-none"
+                        class="field-select"
                     >
-                        <option value="all">ALL REGIONS</option>
+                        <option value="all">{{ t('nodePreview.allRegions') }}</option>
                         <option v-for="region in availableRegions" :key="region" :value="region">
                             {{ region }}
                         </option>
@@ -204,17 +204,17 @@
                 <!-- 视图切换 -->
                 <div>
                     <label
-                        class="block text-[10px] uppercase font-black text-gray-500 dark:text-gray-400 mb-2 tracking-widest pl-1"
+                        class="field-label"
                     >
-                        Layout
+                        {{ t('nodePreview.layout') }}
                     </label>
                     <div class="flex items-center gap-2">
                         <button
                             @click="emit('update:viewMode', 'list')"
                             :class="
                                 viewMode === 'list'
-                                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20'
-                                    : 'bg-gray-100 text-gray-500 dark:bg-gray-700/50 dark:text-gray-400'
+                                    ? 'bg-[var(--text-1)] text-[var(--surface-1)]'
+                                    : 'bg-[var(--surface-hover)] text-[var(--text-2)]'
                             "
                             class="flex h-11 w-11 items-center justify-center rounded-1.5xl text-sm font-medium transition-all hover:scale-105 active:scale-95"
                             :title="t('common.listView')"
@@ -238,8 +238,8 @@
                             @click="emit('update:viewMode', 'card')"
                             :class="
                                 viewMode === 'card'
-                                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20'
-                                    : 'bg-gray-100 text-gray-500 dark:bg-gray-700/50 dark:text-gray-400'
+                                    ? 'bg-[var(--text-1)] text-[var(--surface-1)]'
+                                    : 'bg-[var(--surface-hover)] text-[var(--text-2)]'
                             "
                             class="flex h-11 w-11 items-center justify-center rounded-1.5xl text-sm font-medium transition-all hover:scale-105 active:scale-95"
                             :title="t('common.cardView')"
@@ -265,17 +265,17 @@
                 <!-- 规则处理 -->
                 <div v-if="isProcessedToggleVisible">
                     <label
-                        class="block text-[10px] uppercase font-black text-gray-500 dark:text-gray-400 mb-2 tracking-widest pl-1"
+                        class="field-label"
                     >
-                        Optimization
+                        {{ t('nodePreview.optimization') }}
                     </label>
                     <div class="flex items-center gap-2">
                         <button
                             @click="emit('update:showProcessed', !showProcessed)"
                             :class="
                                 showProcessed
-                                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20'
-                                    : 'bg-gray-100 text-gray-500 dark:bg-gray-700/50 dark:text-gray-400'
+                                    ? 'bg-[var(--text-1)] text-[var(--surface-1)]'
+                                    : 'bg-[var(--surface-hover)] text-[var(--text-2)]'
                             "
                             class="flex h-11 w-11 items-center justify-center rounded-1.5xl text-sm font-medium transition-all hover:scale-105 active:scale-95"
                             :title="t('nodePreview.toggleRawName')"

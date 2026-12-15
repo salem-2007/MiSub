@@ -30,11 +30,43 @@ function normalizeRules(rules) {
                 .map((p) => p.trim())
                 .filter(Boolean);
             normalized.push(...parts);
-        } else if (rule && rule.pattern) {
+        } else if (rule && typeof rule.pattern === 'string' && rule.pattern.trim()) {
+            // 空 pattern 的规则行（UI 里刚添加还没填）必须丢弃：
+            // 否则 include 会因「一条都匹配不上」把全部节点过滤掉。
             normalized.push(rule);
         }
     }
     return normalized;
+}
+
+/** 协议别名归一：UI/外部调用方写 socks、hy2 时与节点实际协议 socks5、hysteria2 对齐 */
+const PROTOCOL_ALIASES = {
+    socks: 'socks5',
+    hy2: 'hysteria2',
+    hysteria: 'hysteria2',
+    shadow: 'ss',
+    shadowsocks: 'ss',
+};
+
+export function normalizeOperatorProtocol(value) {
+    const protocol = String(value || '')
+        .trim()
+        .toLowerCase();
+    return PROTOCOL_ALIASES[protocol] || protocol;
+}
+
+/** values 字段兼容数组 / 逗号分隔字符串（TG 等外部调用方可能传字符串） */
+function normalizeValueList(values) {
+    if (Array.isArray(values)) {
+        return values.map((v) => String(v ?? '').trim()).filter(Boolean);
+    }
+    if (typeof values === 'string') {
+        return values
+            .split(/[,，\n]/)
+            .map((v) => v.trim())
+            .filter(Boolean);
+    }
+    return [];
 }
 
 /**
@@ -81,15 +113,28 @@ function opFilter(nodes, params) {
             });
         }
     }
-    if (protocols?.enabled && Array.isArray(protocols.values)) {
-        const allowed = new Set(protocols.values.map((p) => p.toLowerCase()));
-        result = result.filter((r) => allowed.has(r.protocol.toLowerCase()));
+    if (protocols?.enabled) {
+        const values = normalizeValueList(protocols.values);
+        // 开了开关但还没选协议时视为不限制，而不是把全部节点过滤掉
+        if (values.length > 0) {
+            const allowed = new Set(values.map(normalizeOperatorProtocol));
+            result = result.filter((r) => allowed.has(normalizeOperatorProtocol(r.protocol)));
+        }
     }
-    if (regions?.enabled && Array.isArray(regions.values)) {
-        // Ensure region info is present
-        result = result.map((r) => NodeUtils.ensureRegionInfo(r, true));
-        const allowed = new Set(regions.values);
-        result = result.filter((r) => allowed.has(r.regionZh) || allowed.has(r.region));
+    if (regions?.enabled) {
+        const values = normalizeValueList(regions.values);
+        if (values.length > 0) {
+            // Ensure region info is present
+            result = result.map((r) => NodeUtils.ensureRegionInfo(r, true));
+            const allowed = new Set(values);
+            const allowedUpper = new Set(values.map((v) => v.toUpperCase()));
+            result = result.filter(
+                (r) =>
+                    allowed.has(r.regionZh) ||
+                    allowed.has(r.region) ||
+                    allowedUpper.has(String(r.region || '').toUpperCase())
+            );
+        }
     }
     return result;
 }
@@ -153,7 +198,11 @@ function opRename(nodes, params, context = {}) {
 
     if (template?.enabled && template.template) {
         const counters = new Map();
-        const scope = template.indexScope || template.scope || 'region'; // 默认按地区分组计数，符合用户直觉
+        const rawScope = String(template.indexScope || template.scope || 'region');
+        const scope =
+            rawScope === 'region-protocol' || rawScope === 'region_protocol'
+                ? 'regionProtocol'
+                : rawScope; // 默认按地区分组计数，符合用户直觉
 
         result = result.map((r, index) => {
             const enriched = NodeUtils.ensureRegionInfo(r, true);
@@ -254,6 +303,14 @@ async function opScript(nodes, params = {}, context) {
  * Main Entry Point for Operator Chain
  */
 export async function runOperatorChain(nodeUrls, operators, context = {}) {
+    // 兼容外部调用方把算子链存成 JSON 字符串
+    if (typeof operators === 'string' && operators.trim()) {
+        try {
+            operators = JSON.parse(operators);
+        } catch {
+            return nodeUrls;
+        }
+    }
     if (!Array.isArray(operators) || operators.length === 0) {
         return nodeUrls;
     }
@@ -290,7 +347,9 @@ export async function runOperatorChain(nodeUrls, operators, context = {}) {
 
     // 2. Run Operators sequentially
     for (const op of operators) {
-        const { type, params, enabled } = op;
+        if (!op || typeof op !== 'object') continue;
+        const type = String(op.type || '').toLowerCase();
+        const { params, enabled } = op;
         if (enabled === false) continue;
 
         switch (type) {
@@ -304,33 +363,68 @@ export async function runOperatorChain(nodeUrls, operators, context = {}) {
                 records = await opScript(records, params, enrichedContext);
                 break;
             case 'sort':
-                if (params && Array.isArray(params.keys)) {
+                if (params && Array.isArray(params.keys) && params.keys.length > 0) {
                     const needsRegion = params.keys.some(
                         (k) => k.key === 'region' || k.key === 'regionZh'
                     );
                     if (needsRegion) {
                         records = records.map((r) => NodeUtils.ensureRegionInfo(r, true));
                     }
-                    records.sort(NodeUtils.makeComparator({ keys: params.keys }));
+                    // 协议 customOrder 里的别名（socks/hy2）先归一，否则排序键永远命不中
+                    const keys = params.keys.map((k) =>
+                        k?.key === 'protocol' && Array.isArray(k.customOrder)
+                            ? { ...k, customOrder: k.customOrder.map(normalizeOperatorProtocol) }
+                            : k
+                    );
+                    records = records.map((r) => ({
+                        ...r,
+                        protocol: normalizeOperatorProtocol(r.protocol),
+                    }));
+                    records.sort(
+                        NodeUtils.makeComparator({
+                            keys,
+                            nameIgnoreEmoji: params.nameIgnoreEmoji,
+                        })
+                    );
                 }
                 break;
-            case 'dedup':
+            case 'dedup': {
                 const includeProtocol = params?.includeProtocol !== false;
+                const mode = String(params?.mode || 'serverPort');
+                const preferOrder = normalizeValueList(params?.prefer?.protocolOrder).map(
+                    normalizeOperatorProtocol
+                );
+                const preferRank = (record) => {
+                    const idx = preferOrder.indexOf(normalizeOperatorProtocol(record.protocol));
+                    return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
+                };
                 const seenNodes = new Map();
                 for (const r of records) {
-                    const hostPort = `${r.server}:${r.port}`;
-                    const key = includeProtocol ? `${r.protocol}|${hostPort}` : hostPort;
+                    // mode=url：按完整链接去重（仅名称不同不算重复，与 UI「完整链接」一致）；
+                    // 默认 serverPort：同服务器+端口视为重复。
+                    const key =
+                        mode === 'url'
+                            ? String(r.url || '')
+                            : includeProtocol
+                              ? `${normalizeOperatorProtocol(r.protocol)}|${r.server}:${r.port}`
+                              : `${r.server}:${r.port}`;
                     if (!seenNodes.has(key)) {
                         seenNodes.set(key, r);
                     } else {
                         const existing = seenNodes.get(key);
-                        if ((r.name || '').length > (existing.name || '').length) {
+                        const rankDiff = preferRank(r) - preferRank(existing);
+                        if (
+                            rankDiff < 0 ||
+                            (rankDiff === 0 &&
+                                (r.name || '').length > (existing.name || '').length)
+                        ) {
                             seenNodes.set(key, r);
                         }
                     }
                 }
                 records = Array.from(seenNodes.values());
                 break;
+            }
         }
     }
 

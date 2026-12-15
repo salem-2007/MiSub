@@ -48,13 +48,19 @@ const CUSTOM_RULE_TYPES = new Set([
     'DOMAIN',
     'DOMAIN-SUFFIX',
     'DOMAIN-KEYWORD',
+    'DOMAIN-REGEX',
     'IP-CIDR',
     'IP-CIDR6',
+    'IP-ASN',
     'GEOIP',
     'GEOSITE',
     'DST-PORT',
     'SRC-PORT',
+    'SRC-IP-CIDR',
     'PROCESS-NAME',
+    'PROCESS-PATH',
+    // RULE-SET 的 provider 必须已存在（内置 provider 或模板自带），由 validProviders 校验
+    'RULE-SET',
 ]);
 
 const CHAIN_GROUP_TYPES = new Set(['select', 'url-test', 'fallback', 'load-balance']);
@@ -144,11 +150,15 @@ export function applyGroupToggles(groups, ruleLines, allGroups, enhance) {
  * 自定义规则前置/后置：校验类型白名单与目标组存在，非法行静默丢弃。
  * append 插在 MATCH 之前（MATCH 之后规则永远不命中）。
  */
-export function applyCustomRules(ruleLines, enhance, validTargets) {
+export function applyCustomRules(ruleLines, enhance, validTargets, validProviders = null) {
     if (!enhance.enabled) return ruleLines;
     const valid = (line) => {
         const parts = String(line).split(',').map((p) => p.trim());
-        if (parts.length < 3 || !CUSTOM_RULE_TYPES.has(parts[0])) return false;
+        if (parts.length < 3 || !CUSTOM_RULE_TYPES.has(parts[0].toUpperCase())) return false;
+        if (parts[0].toUpperCase() === 'RULE-SET') {
+            // provider 不存在会让 Mihomo 整份配置加载失败；没给 provider 集合时不放行
+            if (!validProviders || !validProviders.has(parts[1])) return false;
+        }
         return validTargets.has(parts[2]);
     };
     const prepend = enhance.customRules.prepend.filter(valid);
@@ -279,4 +289,86 @@ export function dnsPresetOverride(preset) {
         };
     }
     return null;
+}
+
+/**
+ * 把增强层应用到一份已生成的 Clash 配置对象（INI/YAML 模板路径）。
+ * 此前模板路径会整份覆盖内置输出，clashEnhance（分流组开关/链式组/
+ * 自定义规则/监听端口）在模板模式下静默失效；这里统一补上。
+ *
+ * @param {Object} config 含 proxies / proxy-groups / rules 的配置对象（原地修改并返回）
+ * @param {Object} rawEnhance settings.clashEnhance 原始值
+ * @param {Object} [options]
+ * @param {boolean} [options.mihomo] 是否写 dialer-proxy
+ * @param {Object[]} [options.allGroups] enable 补齐组时用的全量组定义（缺省用全部节点合成 select 组）
+ * @param {Set<string>} [options.validProviders] 自定义 RULE-SET 允许引用的 provider 名
+ * @param {(ruleLines: string[]) => Object} [options.ensureProviders]
+ *        根据最终规则行补 rule-providers 定义，返回要合并进 config 的对象
+ */
+export function applyClashEnhanceToConfig(config, rawEnhance, options = {}) {
+    const enhance = normalizeClashEnhance(rawEnhance);
+    if (!enhance.enabled || !config || typeof config !== 'object') return config;
+
+    const proxies = Array.isArray(config.proxies) ? config.proxies : [];
+    let groups = Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : [];
+    let rules = (Array.isArray(config.rules) ? config.rules : []).map((line) => String(line));
+
+    const allGroups =
+        options.allGroups ||
+        enhance.groups.enable.map((name) => ({
+            name,
+            type: 'select',
+            proxies: [...proxies.map((p) => p.name), 'DIRECT'],
+        }));
+    const toggled = applyGroupToggles(groups, rules, allGroups, enhance);
+    groups = toggled.groups;
+    rules = toggled.ruleLines;
+
+    const chained = applyChainGroups({
+        proxies,
+        groups,
+        enhance,
+        mihomo: Boolean(options.mihomo),
+    });
+    config.proxies = chained.proxies;
+    groups = chained.groups;
+
+    const validTargets = new Set([
+        ...groups.map((grp) => grp.name),
+        ...config.proxies.map((p) => p.name),
+        'DIRECT',
+        'REJECT',
+        'REJECT-DROP',
+        'PASS',
+    ]);
+    const existingProviders = new Set(Object.keys(config['rule-providers'] || {}));
+    const validProviders = new Set([...existingProviders, ...(options.validProviders || [])]);
+    rules = applyCustomRules(rules, enhance, validTargets, validProviders);
+    // 目标不存在的规则（链式组被跳过等）剔除，避免整份配置加载失败
+    rules = rules.filter((line) => {
+        const parts = String(line).split(',').map((p) => p.trim());
+        const target = parts[0] === 'MATCH' ? parts[1] : parts[2];
+        return !target || validTargets.has(target);
+    });
+
+    if (typeof options.ensureProviders === 'function') {
+        const extra = options.ensureProviders(rules) || {};
+        if (Object.keys(extra).length > 0) {
+            config['rule-providers'] = { ...(config['rule-providers'] || {}), ...extra };
+        }
+    }
+
+    const listeners = buildListeners(enhance, validTargets);
+    if (listeners.length > 0) {
+        const existing = Array.isArray(config.listeners) ? config.listeners : [];
+        const usedPorts = new Set(existing.map((l) => Number(l?.port)));
+        config.listeners = [
+            ...existing,
+            ...listeners.filter((l) => !usedPorts.has(l.port)),
+        ];
+    }
+
+    config['proxy-groups'] = groups;
+    config.rules = rules;
+    return config;
 }

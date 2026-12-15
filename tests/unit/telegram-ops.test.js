@@ -212,11 +212,13 @@ describe('write confirmation flow', () => {
 });
 
 describe('AI ops layer', () => {
-    it('degrades to command help when AI is not configured', async () => {
+    it('本地意图在未配置 AI 时也能答常用问题，识别不了才降级提示', async () => {
         const ctx = createCtx();
-        const result = await handleAiOpsMessage(ctx, '哪个订阅快到期');
-        expect(result.text).toContain('尚未配置 AI');
-        expect(result.text).toContain('/status');
+        const expiring = await handleAiOpsMessage(ctx, '哪个订阅快到期');
+        expect(expiring.text).toContain('机场A');
+        const unknown = await handleAiOpsMessage(ctx, '帮我写首诗');
+        expect(unknown.text).toContain('尚未配置 AI');
+        expect(unknown.text).toContain('/status');
     });
 
     it('masks links before sending to AI and restores them locally for add tool', async () => {

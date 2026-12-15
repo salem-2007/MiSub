@@ -26,6 +26,7 @@ import {
     DEFAULT_RELAY_GROUP,
     pruneProxyGroups,
     GEOX_URLS,
+    REMOTE_SOURCES,
 } from './builtin-rules-provider.js';
 import yaml from 'js-yaml';
 
@@ -205,10 +206,19 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
             const validTargets = new Set([
                 ...proxyGroups.map((grp) => grp.name),
                 ...proxies.map((p) => p.name),
+                // 链式组在后面才生成，但自定义规则指向链式组是自然写法，不能静默丢弃
+                ...enhance.chainGroups.flatMap((chain) => [chain.name, `${chain.name}-入口`]),
                 'DIRECT',
                 'REJECT',
+                'REJECT-DROP',
+                'PASS',
             ]);
-            rawRuleLines = applyCustomRules(rawRuleLines, enhance, validTargets);
+            rawRuleLines = applyCustomRules(
+                rawRuleLines,
+                enhance,
+                validTargets,
+                new Set(Object.keys(REMOTE_SOURCES))
+            );
         }
         proxyGroups = pruneProxyGroups(proxyGroups, proxies);
         const rawRules = rawRuleLines
@@ -222,7 +232,7 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
             : getRemoteProviderDefinitions('clash', rawRules, options);
 
         // 转换规则行为最终字符串
-        const clashRules = rawRules
+        let clashRules = rawRules
             .map((r) => {
                 if (typeof r === 'string') return r;
                 if (r.type === 'rule-provider') return `RULE-SET,${r.provider},${r.target}`;
@@ -254,6 +264,21 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
             });
             publicProxies = chained.proxies;
             proxyGroups = pruneProxyGroups(chained.groups, publicProxies);
+            // 链式组因节点缺失被跳过时，指向它的自定义规则目标不存在，
+            // 保留会让 Mihomo 整份配置加载失败，这里一并剔除。
+            const finalTargets = new Set([
+                ...proxyGroups.map((grp) => grp.name),
+                ...publicProxies.map((p) => p.name),
+                'DIRECT',
+                'REJECT',
+                'REJECT-DROP',
+                'PASS',
+            ]);
+            clashRules = clashRules.filter((line) => {
+                const parts = String(line).split(',').map((p) => p.trim());
+                const target = parts[0] === 'MATCH' ? parts[1] : parts[2];
+                return !target || finalTargets.has(target);
+            });
         }
         const listeners = buildListeners(
             enhance,

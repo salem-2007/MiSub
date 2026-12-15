@@ -7,6 +7,7 @@
     import { useDataStore } from '../stores/useDataStore.js';
     import { api } from '../lib/http.js';
     import { useI18n } from '../i18n/index.js';
+    import { simulateOperatorChain } from '../utils/operator-simulate.js';
 
     /**
      * 处理规则页：全局操作符竖向管线（拖拽/启停/展开编辑，组内复用同一组件）。
@@ -60,40 +61,6 @@
     const testResult = ref(null);
     const testableProfiles = computed(() => (profiles.value || []).filter((p) => p.enabled !== false));
 
-    function simulate(nodes, chain) {
-        let list = [...nodes];
-        for (const op of chain) {
-            if (!op.enabled) continue;
-            const params = op.params || {};
-            if (op.type === 'filter') {
-                const include = params.include?.enabled ? params.include.rules || [] : [];
-                const exclude = params.exclude?.enabled ? params.exclude.rules || [] : [];
-                const protocols = params.protocols?.enabled ? params.protocols.values || [] : [];
-                const regions = params.regions?.enabled ? params.regions.values || [] : [];
-                list = list.filter((node) => {
-                    const name = String(node.name || '');
-                    if (include.length && !include.some((rule) => name.includes(rule?.keyword || rule))) return false;
-                    if (exclude.some((rule) => name.includes(rule?.keyword || rule))) return false;
-                    if (protocols.length && !protocols.includes(node.protocol)) return false;
-                    if (regions.length && !regions.includes(node.region)) return false;
-                    return true;
-                });
-            } else if (op.type === 'dedup') {
-                const seen = new Set();
-                list = list.filter((node) => {
-                    const key = `${node.name || ''}|${node.server || node.host || ''}|${node.port || ''}`;
-                    if (seen.has(key)) return false;
-                    seen.add(key);
-                    return true;
-                });
-            } else if (op.type === 'sort') {
-                list = [...list].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
-            }
-            // rename/script 只改名不改数量，模拟中保持不变
-        }
-        return list;
-    }
-
     async function testRun() {
         if (!testProfileId.value || testing.value) return;
         testing.value = true;
@@ -106,7 +73,7 @@
             });
             if (!data?.success) throw new Error(data?.error || data?.message || 'failed');
             const nodes = data.nodes || [];
-            const after = simulate(nodes, operators.value);
+            const after = simulateOperatorChain(nodes, operators.value);
             testResult.value = {
                 before: nodes.length,
                 after: after.length,

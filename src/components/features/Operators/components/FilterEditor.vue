@@ -50,7 +50,19 @@
         updateParam(type, current);
     };
 
-    const commonProtocols = ['vless', 'vmess', 'trojan', 'ss', 'hysteria2', 'socks'];
+    // 协议名必须与后端节点 protocol 一致（socks5 不是 socks），否则勾选后节点全被过滤
+    const commonProtocols = [
+        'vless',
+        'vmess',
+        'trojan',
+        'ss',
+        'ssr',
+        'hysteria2',
+        'tuic',
+        'anytls',
+        'socks5',
+        'http',
+    ];
     const commonRegions = ['香港', '美国', '日本', '新加坡', '台湾', '韩国', '英国', '德国'];
     const regionLabels = {
         香港: 'Hong Kong',

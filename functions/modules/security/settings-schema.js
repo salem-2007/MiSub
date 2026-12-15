@@ -65,6 +65,7 @@ export function migrateSettings(input) {
         allowCommands: telegramOps.allowCommands !== false,
         allowImport: telegramOps.allowImport !== false,
         notifyOnChange: telegramOps.notifyOnChange === true,
+        spoilerSensitive: telegramOps.spoilerSensitive !== false,
     };
     const aiOps =
         settings.aiOps && typeof settings.aiOps === 'object' && !Array.isArray(settings.aiOps)

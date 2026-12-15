@@ -375,17 +375,17 @@
     // 获取协议类型的显示样式
     const getProtocolStyle = (protocol) => {
         const styles = {
-            vmess: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200',
-            vless: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200',
-            trojan: 'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200',
-            ss: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200',
-            ssr: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
-            hysteria2: 'bg-pink-100 text-pink-800 dark:bg-pink-900 dark:text-pink-200',
-            hy2: 'bg-pink-100 text-pink-800 dark:bg-pink-900 dark:text-pink-200',
-            tuic: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200',
-            socks5: 'bg-gray-100 text-gray-800 dark:bg-gray-900 dark:text-gray-200',
-            anytls: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200',
-            unknown: 'bg-gray-100 text-gray-800 dark:bg-gray-900 dark:text-gray-200',
+            vmess: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            vless: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            trojan: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            ss: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            ssr: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            hysteria2: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            hy2: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            tuic: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            socks5: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            anytls: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
+            unknown: 'bg-[var(--surface-hover)] text-[var(--text-2)]',
         };
         return styles[protocol] || styles.unknown;
     };
@@ -541,7 +541,7 @@
             <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between px-2">
                 <div class="min-w-0 space-y-1">
                     <div class="flex items-center gap-2">
-                        <div class="w-1.5 h-6 bg-indigo-600 rounded-full"></div>
+                        <div class="h-6 w-1.5 rounded-full bg-[var(--text-1)]"></div>
                         <h3
                             class="truncate text-lg font-black text-gray-900 dark:text-white sm:text-2xl tracking-tight"
                         >
@@ -561,7 +561,7 @@
                         class="px-4 py-2 text-xs font-bold rounded-xl transition-all shadow-sm active:scale-95"
                         :class="
                             pickingMode
-                                ? 'bg-indigo-600 text-white shadow-indigo-500/20'
+                                ? 'bg-[var(--text-1)] text-[var(--surface-1)]'
                                 : 'bg-gray-100 dark:bg-gray-700/50 text-gray-600 dark:text-gray-300 hover:bg-gray-200'
                         "
                     >
@@ -591,11 +591,11 @@
             <!-- 数据来源说明：未启用持久化时提醒这是实时拉取结果 -->
             <div
                 v-if="!loading && !error && allNodes.length > 0"
-                class="mx-4 mt-4 flex items-start gap-2 rounded-xl border px-4 py-3 text-xs leading-relaxed sm:mx-8"
+                class="mx-4 mt-4 flex items-start gap-2 rounded-[var(--card-radius)] border px-4 py-3 text-xs leading-relaxed sm:mx-8"
                 :class="
                     nodeSource === 'persistence'
-                        ? 'border-emerald-200/70 bg-emerald-50/70 text-emerald-700 dark:border-emerald-500/20 dark:bg-emerald-500/10 dark:text-emerald-300'
-                        : 'border-amber-200/70 bg-amber-50/70 text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300'
+                        ? 'border-[var(--success)]/30 bg-[var(--success-soft)] text-[var(--success)]'
+                        : 'border-[var(--warning)]/30 bg-[var(--warning-soft)] text-[var(--warning)]'
                 "
                 data-testid="node-preview-source-banner"
             >
@@ -614,16 +614,16 @@
             <!-- 统计信息 -->
             <div
                 v-if="!loading && !error && Object.keys(protocolStats).length > 0"
-                class="border-b border-gray-100 bg-gray-50/30 px-4 py-6 dark:border-gray-800/50 dark:bg-gray-900/10 sm:px-8"
+                class="px-4 py-4 sm:px-8"
             >
                 <!-- 桌面端统计布局 (Premium Cards) -->
                 <div class="hidden lg:grid grid-cols-4 gap-6">
                     <div
-                        class="group relative rounded-2xl border border-gray-100 bg-white p-5 shadow-sm transition-all hover:shadow-md dark:border-white/5 dark:bg-white/5"
+                        class="surface-card group relative p-5"
                     >
                         <div class="flex items-center gap-4">
                             <div
-                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400"
+                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-hover)] text-[var(--text-1)]"
                             >
                                 <svg
                                     class="h-6 w-6"
@@ -641,26 +641,26 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
+                                    class="field-label"
                                 >
-                                    Nodes Total
+                                    {{ t('nodePreview.nodesTotal') }}
                                 </div>
-                                <div class="text-2xl font-black text-gray-900 dark:text-white">
+                                <div class="text-2xl font-bold text-[var(--text-1)]">
                                     {{ allNodes.length }}
                                 </div>
                             </div>
                         </div>
                         <div
-                            class="absolute inset-0 rounded-2xl border-2 border-transparent group-hover:border-blue-500/10 transition-colors pointer-events-none"
+                            class="pointer-events-none absolute inset-0 rounded-[var(--card-radius)]"
                         ></div>
                     </div>
 
                     <div
-                        class="group relative rounded-2xl border border-gray-100 bg-white p-5 shadow-sm transition-all hover:shadow-md dark:border-white/5 dark:bg-white/5"
+                        class="surface-card group relative p-5"
                     >
                         <div class="flex items-center gap-4">
                             <div
-                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-purple-50 text-purple-600 dark:bg-purple-500/10 dark:text-purple-400"
+                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-hover)] text-[var(--text-1)]"
                             >
                                 <svg
                                     class="h-6 w-6"
@@ -678,26 +678,26 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
+                                    class="field-label"
                                 >
-                                    Protocols
+                                    {{ t('nodePreview.protocolTypes') }}
                                 </div>
-                                <div class="text-2xl font-black text-gray-900 dark:text-white">
+                                <div class="text-2xl font-bold text-[var(--text-1)]">
                                     {{ Object.keys(protocolStats).length }}
                                 </div>
                             </div>
                         </div>
                         <div
-                            class="absolute inset-0 rounded-2xl border-2 border-transparent group-hover:border-purple-500/10 transition-colors pointer-events-none"
+                            class="pointer-events-none absolute inset-0 rounded-[var(--card-radius)]"
                         ></div>
                     </div>
 
                     <div
-                        class="group relative rounded-2xl border border-gray-100 bg-white p-5 shadow-sm transition-all hover:shadow-md dark:border-white/5 dark:bg-white/5"
+                        class="surface-card group relative p-5"
                     >
                         <div class="flex items-center gap-4">
                             <div
-                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-50 text-orange-600 dark:bg-orange-500/10 dark:text-orange-400"
+                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-hover)] text-[var(--text-1)]"
                             >
                                 <svg
                                     class="h-6 w-6"
@@ -715,26 +715,26 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
+                                    class="field-label"
                                 >
-                                    Regions
+                                    {{ t('nodePreview.regions') }}
                                 </div>
-                                <div class="text-2xl font-black text-gray-900 dark:text-white">
+                                <div class="text-2xl font-bold text-[var(--text-1)]">
                                     {{ Object.keys(regionStats).length }}
                                 </div>
                             </div>
                         </div>
                         <div
-                            class="absolute inset-0 rounded-2xl border-2 border-transparent group-hover:border-orange-500/10 transition-colors pointer-events-none"
+                            class="pointer-events-none absolute inset-0 rounded-[var(--card-radius)]"
                         ></div>
                     </div>
 
                     <div
-                        class="group relative rounded-2xl border border-gray-100 bg-white p-5 shadow-sm transition-all hover:shadow-md dark:border-white/5 dark:bg-white/5"
+                        class="surface-card group relative p-5"
                     >
                         <div class="flex items-center gap-4">
                             <div
-                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400"
+                                class="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-hover)] text-[var(--text-1)]"
                             >
                                 <svg
                                     class="h-6 w-6"
@@ -752,17 +752,17 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
+                                    class="field-label"
                                 >
-                                    Total Pages
+                                    {{ t('nodePreview.totalPages') }}
                                 </div>
-                                <div class="text-2xl font-black text-gray-900 dark:text-white">
+                                <div class="text-2xl font-bold text-[var(--text-1)]">
                                     {{ totalPages }}
                                 </div>
                             </div>
                         </div>
                         <div
-                            class="absolute inset-0 rounded-2xl border-2 border-transparent group-hover:border-emerald-500/10 transition-colors pointer-events-none"
+                            class="pointer-events-none absolute inset-0 rounded-[var(--card-radius)]"
                         ></div>
                     </div>
                 </div>
@@ -770,24 +770,24 @@
                 <!-- 移动端统计布局 (Compact Cards) -->
                 <div class="grid grid-cols-2 gap-3 lg:hidden">
                     <div
-                        class="flex flex-col gap-1 rounded-2xl bg-indigo-50/50 p-4 dark:bg-indigo-500/10"
+                        class="surface-card flex flex-col gap-1 p-4"
                     >
                         <span
-                            class="text-[10px] font-bold text-indigo-400 uppercase tracking-wider"
+                            class="field-label"
                             >{{ t('nodePreview.nodesTotal') }}</span
                         >
-                        <span class="text-2xl font-black text-indigo-600 dark:text-indigo-400">{{
+                        <span class="text-2xl font-bold text-[var(--text-1)]">{{
                             allNodes.length
                         }}</span>
                     </div>
                     <div
-                        class="flex flex-col gap-1 rounded-2xl bg-purple-50/50 p-4 dark:bg-purple-500/10"
+                        class="surface-card flex flex-col gap-1 p-4"
                     >
                         <span
-                            class="text-[10px] font-bold text-purple-400 uppercase tracking-wider"
+                            class="field-label"
                             >{{ t('nodePreview.protocolTypes') }}</span
                         >
-                        <span class="text-2xl font-black text-purple-600 dark:text-purple-400">{{
+                        <span class="text-2xl font-bold text-[var(--text-1)]">{{
                             Object.keys(protocolStats).length
                         }}</span>
                     </div>
@@ -797,7 +797,7 @@
             <!-- 筛选控件 - 统一响应式布局 -->
             <NodeFilters
                 v-if="!loading && !error && Object.keys(protocolStats).length > 0"
-                class="px-3 sm:px-6 py-2 sm:py-4 border-b border-gray-200 dark:border-gray-700"
+                class="px-3 py-2 sm:px-6 sm:py-4"
                 :search-query="searchQuery"
                 :protocol-filter="protocolFilter"
                 :region-filter="regionFilter"
@@ -816,7 +816,7 @@
 
             <!-- 节点列表 -->
             <div
-                class="flex-1 overflow-hidden bg-white dark:bg-gray-800"
+                class="flex-1 overflow-hidden"
                 :class="{ 'pb-24 sm:pb-28': pickingMode }"
                 style="min-height: 0"
             >
@@ -827,7 +827,7 @@
                             class="rounded-xl border border-gray-200/70 bg-white px-8 py-8 text-center shadow-sm dark:border-white/10 dark:bg-white/5"
                         >
                             <div
-                                class="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600"
+                                class="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-[var(--text-1)]"
                             ></div>
                             <p class="mt-4 text-sm text-gray-500 dark:text-gray-400">
                                 {{ t('nodePreview.loadingNodes') }}
@@ -838,10 +838,10 @@
                     <!-- 错误状态 -->
                     <div v-else-if="error" class="flex h-64 items-center justify-center">
                         <div
-                            class="rounded-xl border border-red-200/70 bg-red-50/80 px-8 py-8 text-center shadow-sm dark:border-red-500/20 dark:bg-red-500/10"
+                            class="rounded-[var(--card-radius)] border border-[var(--danger)]/30 bg-[var(--danger-soft)] px-8 py-8 text-center shadow-sm"
                         >
                             <svg
-                                class="mx-auto h-12 w-12 text-red-500"
+                                class="mx-auto h-12 w-12 text-[var(--danger)]"
                                 fill="none"
                                 stroke="currentColor"
                                 viewBox="0 0 24 24"
@@ -853,10 +853,10 @@
                                     d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L3.732 16.5c-.77.833.192 2.5 1.732 2.5z"
                                 />
                             </svg>
-                            <p class="mt-4 text-sm text-red-600 dark:text-red-400">{{ error }}</p>
+                            <p class="mt-4 text-sm text-[var(--danger)]">{{ error }}</p>
                             <button
                                 @click="loadNodes"
-                                class="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700"
+                                class="mt-3 min-h-11 rounded-lg bg-[var(--danger)] px-4 py-2 text-sm font-medium text-white transition-colors hover:opacity-90"
                             >
                                 {{ t('common.retry') }}
                             </button>
@@ -939,7 +939,7 @@
             class="fixed bottom-4 left-1/2 z-50 w-[94%] max-w-2xl -translate-x-1/2 sm:bottom-6"
         >
             <div
-                class="flex items-center justify-between gap-4 rounded-2xl border border-white/20 bg-indigo-600 p-4 text-white shadow-2xl backdrop-blur-md"
+                class="flex items-center justify-between gap-4 rounded-[var(--card-radius)] bg-[var(--text-1)] p-4 text-[var(--surface-1)] shadow-2xl"
             >
                 <div class="flex flex-col">
                     <span class="text-xs opacity-80 tracking-widest font-bold">{{
@@ -966,7 +966,7 @@
                     </button>
                     <button
                         @click="handleSaveSelection"
-                        class="rounded-xl bg-white px-4 py-2 text-sm font-bold text-indigo-600 shadow-lg transition-all hover:bg-indigo-50 active:scale-95"
+                        class="rounded-xl bg-white px-4 py-2 text-sm font-bold text-[var(--text-1)] shadow-lg transition-all hover:bg-[var(--surface-hover)] active:scale-95"
                     >
                         {{ t('nodePreview.saveSelection') }}
                     </button>

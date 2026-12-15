@@ -222,6 +222,7 @@ export function parseIniTemplate(templateText, options = {}) {
             skipCertVerify: Boolean(options.skipCertVerify),
             enableUdp: Boolean(options.enableUdp),
             customDnsOverride: options.customDnsOverride || '',
+            clashEnhance: options.clashEnhance || null,
             dnsMode: options.dnsMode || 'clean',
         },
         extras: parsedChainProxy.length > 0 ? { chainProxy: parsedChainProxy } : {},

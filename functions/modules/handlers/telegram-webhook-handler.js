@@ -34,14 +34,18 @@ import {
     parseOpsCommand,
     handleOpsCommand,
     handleAiOpsMessage,
+    handleOpsNav,
     requestWriteTool,
     executeWriteTool,
     consumePendingAction,
     cancelPendingAction,
     classifyAddInput,
     buildOpsHelpText,
+    buildHelpKeyboard,
+    buildMenuResult,
     recordOpsAudit,
 } from '../telegram-ops.js';
+import { splitTelegramText, stripHtml, spoiler } from '../telegram-cards.js';
 
 // ==================== 存储与配置 ====================
 
@@ -136,6 +140,7 @@ async function getTelegramPushConfig(env, cache = null) {
         webhook_secret: config.webhook_secret || env.TELEGRAM_PUSH_WEBHOOK_SECRET,
         allowed_user_ids: allowedUserIds.map((id) => id?.toString().trim()).filter(Boolean),
         admin_chat_ids: resolveTelegramOpsConfig(settings, env).adminChatIds,
+        spoiler_sensitive: resolveTelegramOpsConfig(settings, env).ops.spoilerSensitive,
         allow_all_users: config.allow_all_users === true,
         rate_limit: config.rate_limit || {
             max_per_minute: 1000,
@@ -329,7 +334,7 @@ async function handleFileInput(chatId, message, userId, config, env, requestCach
                 .join('\n');
             await sendTelegramMessage(
                 chatId,
-                `📄 解析文件 <b>${fileName}</b>，识别到 <b>${nodes.length}</b> 个节点，正在导入…`,
+                `📄 解析文件 <b>${escapeHtml(fileName)}</b>，识别到 <b>${nodes.length}</b> 个节点，正在导入…`,
                 env
             );
             return await handleNodeInput(chatId, nodeLines, userId, env, requestCache, {
@@ -343,7 +348,7 @@ async function handleFileInput(chatId, message, userId, config, env, requestCach
         if (subs.length > 0) {
             await sendTelegramMessage(
                 chatId,
-                `📄 解析文件 <b>${fileName}</b>，识别到 <b>${subs.length}</b> 个订阅链接，正在导入…`,
+                `📄 解析文件 <b>${escapeHtml(fileName)}</b>，识别到 <b>${subs.length}</b> 个订阅链接，正在导入…`,
                 env
             );
             return await handleNodeInput(chatId, subs.join('\n'), userId, env, requestCache, {
@@ -354,7 +359,7 @@ async function handleFileInput(chatId, message, userId, config, env, requestCach
 
         await sendTelegramMessage(
             chatId,
-            `❌ 未能从文件 <b>${fileName}</b> 中识别到节点或订阅链接\n\n` +
+            `❌ 未能从文件 <b>${escapeHtml(fileName)}</b> 中识别到节点或订阅链接\n\n` +
                 '支持的格式：\n' +
                 '1. 节点链接文本（每行一个）\n' +
                 '2. Base64 订阅内容\n' +
@@ -365,7 +370,7 @@ async function handleFileInput(chatId, message, userId, config, env, requestCach
         return createJsonResponse({ ok: true });
     } catch (error) {
         console.error('[Telegram Push] File handling error:', error);
-        await sendTelegramMessage(chatId, `❌ 处理文件失败：${error.message}`, env);
+        await sendTelegramMessage(chatId, `❌ 处理文件失败：${escapeHtml(error.message)}`, env);
         return createJsonResponse({ ok: true });
     }
 }
@@ -396,6 +401,42 @@ function buildImportGroupName({ source = 'text', fileName = '', now = new Date()
 
     const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
     return `TG-导入-${dateStr} ${timeStr}`;
+}
+
+/**
+ * 分组回调编码：旧实现 encodeURIComponent(name).slice(0,40)，
+ * 中文组名一字编码 9 字符，极易截断到 %XX 中间导致找不到分组。
+ * 改为分组序号（按数量降序、名称升序的确定性排序），旧编码回调仍兼容解析。
+ */
+function sortedGroupEntries(nodes) {
+    const counts = new Map();
+    nodes.forEach((n) => {
+        const g = (n.group || '').trim();
+        if (g) counts.set(g, (counts.get(g) || 0) + 1);
+    });
+    return Array.from(counts.entries()).sort(
+        (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh')
+    );
+}
+
+async function resolveGroupCallbackName(type, raw, userId, env) {
+    if (raw === '__all__') return null;
+    if (raw === '__none__') return '__none__';
+    const idxMatch = String(raw).match(/^g(\d+)$/);
+    if (idxMatch) {
+        const allNodes = await getUserNodes(userId, env);
+        const nodes =
+            type === 'sub'
+                ? allNodes.filter((n) => /^https?:\/\//i.test(n.url || ''))
+                : allNodes.filter((n) => !/^https?:\/\//i.test(n.url || ''));
+        const entries = sortedGroupEntries(nodes);
+        return entries[Number(idxMatch[1])]?.[0] ?? null;
+    }
+    try {
+        return decodeURIComponent(raw);
+    } catch {
+        return raw;
+    }
 }
 
 /**
@@ -436,7 +477,7 @@ async function handleGroupSelect(
 
     // 构建分组按钮（每行 2 个）
     const buttons = [];
-    const entries = Array.from(groupCounts.entries()).sort((a, b) => b[1] - a[1]);
+    const entries = sortedGroupEntries(nodes);
     for (let i = 0; i < entries.length; i += 2) {
         const row = [];
         for (let j = i; j < Math.min(i + 2, entries.length); j++) {
@@ -445,7 +486,7 @@ async function handleGroupSelect(
             const short = name.length > 20 ? `${name.slice(0, 18)}…` : name;
             row.push({
                 text: `${short} (${count})`,
-                callback_data: `grp_${type}_${encodeURIComponent(name).slice(0, 40)}`,
+                callback_data: `grp_${type}_g${j}`,
             });
         }
         buttons.push(row);
@@ -507,17 +548,15 @@ async function handleGroupManage(
         '\n\n点击分组可重命名或删除：';
 
     const buttons = [];
-    Array.from(groupCounts.entries())
-        .sort((a, b) => b[1] - a[1])
-        .forEach(([name, count]) => {
-            const short = name.length > 16 ? `${name.slice(0, 14)}…` : name;
-            buttons.push([
-                {
-                    text: `📁 ${short} (${count})`,
-                    callback_data: `gmgr_${type}_${encodeURIComponent(name).slice(0, 40)}`,
-                },
-            ]);
-        });
+    sortedGroupEntries(nodes).forEach(([name, count], idx) => {
+        const short = name.length > 16 ? `${name.slice(0, 14)}…` : name;
+        buttons.push([
+            {
+                text: `📁 ${short} (${count})`,
+                callback_data: `gmgr_${type}_g${idx}`,
+            },
+        ]);
+    });
 
     buttons.push([{ text: '🔙 返回菜单', callback_data: 'cmd_menu' }]);
 
@@ -558,7 +597,8 @@ async function handleGroupActions(
         `包含 ${count} 项\n\n` +
         '选择要执行的操作：';
 
-    const encoded = encodeURIComponent(groupName).slice(0, 40);
+    const groupIdx = sortedGroupEntries(nodes).findIndex(([name]) => name === groupName);
+    const encoded = groupIdx >= 0 ? `g${groupIdx}` : encodeURIComponent(groupName).slice(0, 40);
     const keyboard = {
         inline_keyboard: [
             [
@@ -615,24 +655,42 @@ async function applyGroupOperation(
 
     if (op === 'delete') {
         // 删除分组：把成员移除（这里语义同「删除该组内所有项」）
+        const removedIds = new Set();
         const remaining = allSubscriptions.filter((sub) => {
             const isSub = /^https?:\/\//i.test(sub.url || '');
             const sameType = type === 'sub' ? isSub : !isSub;
             const sameGroup = (sub.group || '').trim() === groupName;
             if (sameType && sameGroup) {
                 changed++;
+                removedIds.add(sub.id);
                 return false;
             }
             return true;
         });
         await storageAdapter.putAllSubscriptions(remaining);
+        cache.subscriptions = remaining;
+        if (removedIds.size) {
+            const profiles = await getCachedProfiles(env, cache);
+            let profilesChanged = false;
+            for (const profile of profiles) {
+                for (const field of ['subscriptions', 'manualNodes']) {
+                    if (Array.isArray(profile[field])) {
+                        const before = profile[field].length;
+                        profile[field] = profile[field].filter((id) => !removedIds.has(id));
+                        if (profile[field].length !== before) profilesChanged = true;
+                    }
+                }
+            }
+            if (profilesChanged) await storageAdapter.putAllProfiles(profiles);
+        }
     } else {
         if (changed === 0) return 0;
         await storageAdapter.putAllSubscriptions(allSubscriptions);
+        cache.subscriptions = allSubscriptions;
     }
 
-    // 清理节点缓存，避免前端读到旧数据
-    if (type === 'node') await clearAllNodeCaches(env);
+    // 清理节点缓存，避免前端读到旧数据（旧代码误传 env）
+    if (type === 'node') await clearAllNodeCaches(storageAdapter);
 
     return changed;
 }
@@ -680,87 +738,185 @@ function parseTargetArgs(args) {
 // ==================== Telegram API ====================
 
 /**
- * 发送 Telegram 消息
+ * Telegram API 调用统一入口。
+ * 旧实现把 options（含 requestCache 整个缓存对象）展开进请求体，
+ * 轻则请求体膨胀/泄露订阅链接给 Telegram 服务端，重则序列化失败被吞，
+ * 表现为「大部分功能没反应」。这里只透传 Telegram 认识的字段，
+ * 失败返回 { ok:false, error } 并打日志，绝不静默。
  */
-async function sendTelegramMessage(chatId, text, env, options = {}) {
-    try {
-        const config = await getTelegramPushConfig(env, options.requestCache || null);
-        if (!config.bot_token) {
-            console.error('[Telegram Push] Bot token not configured');
-            return;
-        }
+const TG_SEND_FIELDS = ['reply_markup', 'disable_web_page_preview', 'reply_to_message_id'];
 
-        const body = {
-            chat_id: chatId,
-            text: text,
-            parse_mode: 'HTML',
-            ...options,
-        };
-
-        const response = await fetch(
-            `https://api.telegram.org/bot${config.bot_token}/sendMessage`,
-            {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-            }
-        );
-
-        if (!response.ok) {
-            console.error('[Telegram Push] Failed to send message:', await response.clone().text());
-        }
-
-        return response;
-    } catch (error) {
-        console.error('[Telegram Push] Error sending message:', error);
+async function callTelegramApi(env, method, body, requestCache = null) {
+    const config = await getTelegramPushConfig(env, requestCache);
+    if (!config.bot_token) {
+        console.error('[Telegram] Bot token not configured');
+        return { ok: false, error: '未配置 Bot Token' };
     }
-}
-
-/**
- * 编辑 Telegram 消息
- */
-async function editTelegramMessage(chatId, messageId, text, env, options = {}) {
     try {
-        const config = await getTelegramPushConfig(env, options.requestCache || null);
-        if (!config.bot_token) return;
-
-        const body = {
-            chat_id: chatId,
-            message_id: messageId,
-            text: text,
-            parse_mode: 'HTML',
-            ...options,
-        };
-
-        await fetch(`https://api.telegram.org/bot${config.bot_token}/editMessageText`, {
+        const response = await fetch(`https://api.telegram.org/bot${config.bot_token}/${method}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
         });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || data?.ok === false) {
+            const description = data?.description || `HTTP ${response.status}`;
+            console.error(`[Telegram] ${method} failed:`, description);
+            return { ok: false, error: description, status: response.status };
+        }
+        return { ok: true, result: data?.result };
     } catch (error) {
-        console.error('[Telegram Push] Error editing message:', error);
+        console.error(`[Telegram] ${method} error:`, error?.message || error);
+        return { ok: false, error: error?.message || '网络错误' };
     }
 }
 
-/**
- * 回答 Callback Query
- */
-async function answerCallbackQuery(callbackQueryId, text, env, showAlert = false) {
-    try {
-        const config = await getTelegramPushConfig(env);
-        if (!config.bot_token) return;
+function pickSendFields(options = {}) {
+    const picked = {};
+    for (const field of TG_SEND_FIELDS) {
+        if (options[field] !== undefined) picked[field] = options[field];
+    }
+    return picked;
+}
 
-        await fetch(`https://api.telegram.org/bot${config.bot_token}/answerCallbackQuery`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                callback_query_id: callbackQueryId,
-                text: text,
-                show_alert: showAlert,
-            }),
-        });
+/**
+ * 发送 Telegram 消息：长文本自动拆多条；HTML 解析失败降级纯文本重试，
+ * 保证用户至少收到回复而不是静默消失。
+ */
+async function sendTelegramMessage(chatId, text, env, options = {}) {
+    const chunks = splitTelegramText(String(text ?? ''));
+    let last = { ok: true };
+    for (let i = 0; i < chunks.length; i++) {
+        const isLast = i === chunks.length - 1;
+        const body = {
+            chat_id: chatId,
+            text: chunks[i],
+            parse_mode: 'HTML',
+            ...(isLast ? pickSendFields(options) : {}),
+        };
+        last = await callTelegramApi(env, 'sendMessage', body, options.requestCache || null);
+        if (!last.ok && /parse|entities|tag/i.test(last.error || '')) {
+            console.warn('[Telegram] HTML parse failed, retrying as plain text');
+            last = await callTelegramApi(
+                env,
+                'sendMessage',
+                { chat_id: chatId, text: stripHtml(chunks[i]), ...(isLast ? pickSendFields(options) : {}) },
+                options.requestCache || null
+            );
+        }
+        if (!last.ok) break;
+    }
+    return last;
+}
+
+/**
+ * 编辑 Telegram 消息：内容未变化（message is not modified）视为成功；
+ * HTML 解析失败降级纯文本；编辑失败时回退新发一条，避免按钮点了没反应。
+ */
+async function editTelegramMessage(chatId, messageId, text, env, options = {}) {
+    const chunks = splitTelegramText(String(text ?? ''));
+    const body = {
+        chat_id: chatId,
+        message_id: messageId,
+        text: chunks[0],
+        parse_mode: 'HTML',
+        ...pickSendFields(options),
+    };
+    let result = await callTelegramApi(env, 'editMessageText', body, options.requestCache || null);
+    if (!result.ok && /not modified/i.test(result.error || '')) return { ok: true };
+    if (!result.ok && /parse|entities|tag/i.test(result.error || '')) {
+        result = await callTelegramApi(
+            env,
+            'editMessageText',
+            { ...body, text: stripHtml(chunks[0]), parse_mode: undefined },
+            options.requestCache || null
+        );
+        if (!result.ok && /not modified/i.test(result.error || '')) return { ok: true };
+    }
+    if (!result.ok) {
+        // 原消息可能已删/太旧：新发一条，保证有反馈
+        return sendTelegramMessage(chatId, text, env, options);
+    }
+    for (const extra of chunks.slice(1)) {
+        await sendTelegramMessage(chatId, extra, env, { requestCache: options.requestCache });
+    }
+    return result;
+}
+
+/**
+ * 回答 Callback Query。确认后重放旧回调时 id 是伪造的，直接跳过。
+ */
+async function answerCallbackQuery(callbackQueryId, text, env, showAlert = false, requestCache = null) {
+    if (!callbackQueryId || callbackQueryId === 'ops-confirmed') return { ok: true, skipped: true };
+    return callTelegramApi(
+        env,
+        'answerCallbackQuery',
+        {
+            callback_query_id: callbackQueryId,
+            text: String(text || '').slice(0, 200),
+            show_alert: showAlert,
+        },
+        requestCache
+    );
+}
+
+/** 发送文件（备份导出等）：multipart 上传，caption 可选。 */
+async function sendTelegramDocument(chatId, document, env, requestCache = null) {
+    const config = await getTelegramPushConfig(env, requestCache);
+    if (!config.bot_token) return { ok: false, error: '未配置 Bot Token' };
+    try {
+        const form = new FormData();
+        form.append('chat_id', String(chatId));
+        if (document.caption) form.append('caption', String(document.caption).slice(0, 1024));
+        form.append(
+            'document',
+            new File([document.content], document.filename || 'misub-backup.json', {
+                type: 'application/json',
+            })
+        );
+        const response = await fetch(
+            `https://api.telegram.org/bot${config.bot_token}/sendDocument`,
+            { method: 'POST', body: form }
+        );
+        const data = await response.json().catch(() => null);
+        if (!response.ok || data?.ok === false) {
+            const description = data?.description || `HTTP ${response.status}`;
+            console.error('[Telegram] sendDocument failed:', description);
+            return { ok: false, error: description };
+        }
+        return { ok: true, result: data?.result };
     } catch (error) {
-        console.error('[Telegram Push] Error answering callback:', error);
+        console.error('[Telegram] sendDocument error:', error?.message || error);
+        return { ok: false, error: error?.message || '网络错误' };
+    }
+}
+
+/** 发送图片（订阅二维码等）。 */
+async function sendTelegramPhoto(chatId, photo, env, requestCache = null) {
+    const config = await getTelegramPushConfig(env, requestCache);
+    if (!config.bot_token) return { ok: false, error: '未配置 Bot Token' };
+    try {
+        const form = new FormData();
+        form.append('chat_id', String(chatId));
+        if (photo.caption) form.append('caption', String(photo.caption).slice(0, 1024));
+        form.append(
+            'photo',
+            new File([photo.bytes], photo.filename || 'qrcode.png', { type: 'image/png' })
+        );
+        const response = await fetch(`https://api.telegram.org/bot${config.bot_token}/sendPhoto`, {
+            method: 'POST',
+            body: form,
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || data?.ok === false) {
+            const description = data?.description || `HTTP ${response.status}`;
+            console.error('[Telegram] sendPhoto failed:', description);
+            return { ok: false, error: description };
+        }
+        return { ok: true, result: data?.result };
+    } catch (error) {
+        console.error('[Telegram] sendPhoto error:', error?.message || error);
+        return { ok: false, error: error?.message || '网络错误' };
     }
 }
 
@@ -938,318 +1094,74 @@ async function handleStartCommand(chatId, env) {
 /**
  * 处理 /help 命令
  */
-async function handleHelpCommand(chatId, env) {
-    const message =
-        buildOpsHelpText(false) +
-        '\n\n📖 <b>MiSub Bot 命令帮助</b>\n\n' +
-        '<b>📤 添加节点</b>\n' +
-        '直接发送节点链接（支持批量）\n\n' +
-        '<b>📋 查看</b>\n' +
-        '/list - 选择节点列表 / 机场列表\n' +
-        '/stats - 统计信息\n' +
-        '/info [序号] - 节点详情\n' +
-        '/search [词] - 搜索节点\n\n' +
-        '<b>✏️ 编辑</b>\n' +
-        '/enable [序号] - 启用\n' +
-        '/disable [序号] - 禁用\n' +
-        '/rename [序号] [名] - 重命名\n' +
-        '/delete [序号] - 删除\n\n' +
-        '<b>🔧 工具</b>\n' +
-        '/groups [node|sub] - 分组管理\n' +
-        '/grename [旧组] [新组] - 重命名分组\n' +
-        '/bind - 绑定订阅组\n' +
-        '/sort [类型] - 排序\n' +
-        '/dup - 去重\n' +
-        '/copy [序号] - 复制链接\n' +
-        '/menu - 快捷菜单\n\n' +
-        '💡 序号支持：1 | 1,3,5 | all';
-
-    await sendTelegramMessage(chatId, message, env);
+async function handleHelpCommand(chatId, env, requestCache = null) {
+    const settings = requestCache ? await getCachedSettings(env, requestCache) : {};
+    const aiConfigured = resolveTelegramOpsConfig(settings, env).ai.configured;
+    const legacy =
+        '\n\n<blockquote expandable>📖 <b>旧指令（仍可用）</b>\n' +
+        '/list 选择列表 · /stats 统计 · /info [序号] 详情 · /search [词] 搜索\n' +
+        '/enable /disable [序号] 启停 · /rename [序号] [名] · /delete [序号]\n' +
+        '/groups [node|sub] 分组 · /grename [旧组] [新组] · /bind 绑定订阅组\n' +
+        '/sort [类型] 排序 · /dup 去重 · /copy [序号] 复制链接 · /export 导出\n' +
+        '序号支持：1 | 1,3,5 | all（旧指令序号为订阅+节点混排，新指令按类型编号）</blockquote>';
+    await sendTelegramMessage(chatId, buildOpsHelpText(aiConfigured) + legacy, env, {
+        requestCache,
+        reply_markup: buildHelpKeyboard(),
+    });
 }
 
-/**
- * 处理 /menu 命令 - 快捷菜单
- */
-async function handleMenuCommand(chatId, env, messageId = null, requestCache = null) {
-    const keyboard = {
-        inline_keyboard: [
-            [
-                { text: '\uD83D\uDE80 节点列表', callback_data: 'cmd_list_node' }, // 🚀
-                { text: '\uD83D\uDCE1 机场列表', callback_data: 'cmd_list_sub' }, // 📡
-                { text: '\uD83D\uDCCA 统计', callback_data: 'cmd_stats' }, // 📊
-            ],
-            [
-                { text: '\uD83D\uDCC1 分组管理', callback_data: 'gmls_node' }, // 📁
-                { text: '\uD83D\uDD17 绑定', callback_data: 'cmd_bind' }, // 🔗
-                { text: '\uD83D\uDD0D 搜索', callback_data: 'prompt_search' }, // 🔍
-            ],
-            [{ text: '\u2753 帮助', callback_data: 'cmd_help' }], // ❓
-            [
-                { text: '\u2705 全启用', callback_data: 'cmd_enable_all' }, // ✅
-                { text: '\u26D4 全禁用', callback_data: 'cmd_disable_all' }, // ⛔
-            ],
-            [
-                { text: '\uD83D\uDDD1\uFE0F 清空', callback_data: 'confirm_delete_all' }, // 🗑️
-            ],
-        ],
-    };
-
-    if (messageId) {
-        await editTelegramMessage(chatId, messageId, '📱 <b>快捷菜单</b>', env, {
-            requestCache,
-            reply_markup: keyboard,
-        });
-    } else {
-        await sendTelegramMessage(chatId, '📱 <b>快捷菜单</b>', env, {
-            requestCache,
-            reply_markup: keyboard,
-        });
-    }
-}
-
-/**
- * 处理 /list 命令 - 节点列表（带分页和操作按钮）
- */
-async function handleListCommand(
-    chatId,
-    userId,
-    env,
-    page = 0,
-    type = 'all',
-    messageId = null,
-    requestCache = null,
-    groupFilter = null
-) {
-    try {
-        const cache = requestCache || createRequestCache();
-        const allNodes = await getUserNodes(userId, env);
-        const profiles = await getCachedProfiles(env, cache);
-        const settings = await getCachedSettings(env, cache);
-        const config = settings.telegram_push_config || {};
-
-        // 过滤节点
-        let userNodes = allNodes;
-        let title = '列表';
-        if (type === 'node') {
-            userNodes = allNodes.filter((n) => !/^https?:\/\//i.test(n.url || ''));
-            title = '\uD83D\uDE80 节点列表'; // 🚀
-        } else if (type === 'sub') {
-            userNodes = allNodes.filter((n) => /^https?:\/\//i.test(n.url || ''));
-            title = '\uD83D\uDCE1 机场列表'; // 📡
-        }
-
-        // 按分组过滤（null = 不过滤，'__none__' = 仅未分组）
-        if (groupFilter === '__none__') {
-            userNodes = userNodes.filter((n) => !(n.group || '').trim());
-            title += ' · 未分组';
-        } else if (groupFilter) {
-            userNodes = userNodes.filter((n) => (n.group || '').trim() === groupFilter);
-            title += ` · ${groupFilter}`;
-        }
-
-        // 获取当前绑定的订阅组
-        const boundProfileId = getUserBoundProfileId(config, userId);
-        const boundProfile = boundProfileId ? profiles.find((p) => p.id === boundProfileId) : null;
-        const boundNodeIds = new Set(boundProfile?.manualNodes || []);
-
-        if (userNodes.length === 0) {
-            let emptyMsg = `\uD83D\uDCCB <b>暂无${type === 'sub' ? '机场订阅' : type === 'node' ? '节点' : '资源'}</b>\n\n`; // 📋
-            if (type === 'sub') emptyMsg += '发送包含 http/https 的链接即可添加机场订阅';
-            else emptyMsg += '直接发送 ss/vless 等链接即可添加节点';
-
-            if (messageId) {
-                // Add back button even for empty list
-                const keyboard = {
-                    inline_keyboard: [[{ text: '🔙 返回菜单', callback_data: 'cmd_menu' }]],
-                };
-                await editTelegramMessage(chatId, messageId, emptyMsg, env, {
-                    reply_markup: keyboard,
-                });
-            } else {
-                await sendTelegramMessage(chatId, emptyMsg, env);
-            }
-            return;
-        }
-
-        const pageSize = 6; // 减少每页数量以容纳更多信息
-        const totalPages = Math.ceil(userNodes.length / pageSize);
-        const currentPage = Math.min(Math.max(0, page), totalPages - 1);
-        const startIdx = currentPage * pageSize;
-        const endIdx = Math.min(startIdx + pageSize, userNodes.length);
-
-        let message = `\uD83D\uDCCB <b>${title}</b> (${userNodes.length} 个)\n`; // 📋
-        message += `第 ${currentPage + 1}/${totalPages} 页`;
-        if (boundProfile) {
-            message += ` | 绑定: ${escapeHtml(boundProfile.name)}`;
-        }
-        message += '\n\n';
-
-        for (let i = startIdx; i < endIdx; i++) {
-            const node = userNodes[i];
-            const nodeUrl = node.url || '';
-            const isSub = /^https?:\/\//i.test(nodeUrl);
-
-            let protocol = '未知';
-            if (isSub) {
-                protocol = '订阅';
-            } else if (nodeUrl.includes('://')) {
-                try {
-                    protocol = nodeUrl.split('://')[0].toUpperCase();
-                } catch (e) {
-                    protocol = 'UNKNOWN';
-                }
-            }
-
-            const status = node.enabled ? '\u2705' : '\u26D4'; // ✅ ⛔
-            const inProfile = boundNodeIds.has(node.id) ? '\uD83D\uDD17' : ''; // 🔗
-            const typeIcon = isSub ? '\uD83D\uDCE1 ' : '\uD83D\uDE80 '; // 📡 🚀
-
-            message += `<b>${i + 1}.</b> ${status}${inProfile} ${typeIcon}${escapeHtml(node.name || '未命名')} <code>${protocol}</code>\n`;
-        }
-
-        message += '\n点击序号查看详情和操作';
-
-        // 构建按钮：当前页节点的快捷按钮
-        const nodeButtons = [];
-        for (let i = startIdx; i < endIdx; i++) {
-            const isSubList = type === 'sub';
-            // 如果是混合列表('all'), 检测URL; 如果明确是 'sub', 则就是sub.
-            // 但 handleListCommand 的 type 参数已经区分了 'node', 'sub', 'all'.
-            // 这里我们尽量明确:
-            const actionPrefix =
-                type === 'sub' || (type === 'all' && /^https?:\/\//i.test(userNodes[i].url || ''))
-                    ? 'node_action_sub_'
-                    : 'node_action_node_';
-
-            nodeButtons.push({
-                text: `${i + 1}`,
-                callback_data: `${actionPrefix}${i}`,
-            });
-        }
-
-        // 分页按钮
-        const navButtons = [];
-        const typePrefix = type !== 'all' ? `${type}_` : '';
-
-        if (currentPage > 0) {
-            navButtons.push({
-                text: '\u2B05\uFE0F',
-                callback_data: `list_page_${typePrefix}${currentPage - 1}`,
-            }); // ⬅️
-        }
-
-        // Add Back button in the middle or separate row?
-        // Let's put pagination < > on one row, and Back on another or same?
-        // Standard: <  Page  >
-        // Row 2: Back
-
-        navButtons.push({ text: `${currentPage + 1}/${totalPages}`, callback_data: 'noop' });
-
-        if (currentPage < totalPages - 1) {
-            navButtons.push({
-                text: '\u27A1\uFE0F',
-                callback_data: `list_page_${typePrefix}${currentPage + 1}`,
-            }); // ➡️
-        }
-
-        const backButtonRow = [
-            { text: '🔙 返回分组', callback_data: `cmd_list_${type === 'sub' ? 'sub' : 'node'}` },
-            { text: '🏠 菜单', callback_data: 'cmd_menu' },
-        ];
-
-        const keyboard = {
-            inline_keyboard: [nodeButtons, navButtons, backButtonRow],
-        };
-
-        if (messageId) {
-            await editTelegramMessage(chatId, messageId, message, env, { reply_markup: keyboard });
-        } else {
-            await sendTelegramMessage(chatId, message, env, { reply_markup: keyboard });
-        }
-    } catch (error) {
-        console.error('[Telegram Push] List command failed:', error);
-        await sendTelegramMessage(chatId, `\u274C 获取列表失败: ${error.message}`, env); // ❌
-    }
-}
-
+/** /list 选择器：节点/机场分开看，不混排。 */
 async function handleListTypeSelector(chatId, env, messageId = null, requestCache = null) {
-    const message =
-        '📋 <b>请选择列表类型</b>\n\n' +
-        '🚀 节点列表：手动添加的代理节点\n' +
-        '📡 机场列表：HTTP/HTTPS 机场订阅源\n\n' +
-        '节点和机场订阅分开管理，避免序号混淆。';
+    const text =
+        '📋 <b>请选择列表类型</b>\n━━━━━━━━━━━━━━\n' +
+        '🚀 节点列表：手动节点\n📡 机场列表：订阅源\n\n' +
+        '也可以直接用 /nodes、/subs、/profiles（卡片列表，每页 6 个）。';
     const keyboard = {
         inline_keyboard: [
             [
                 { text: '🚀 节点列表', callback_data: 'cmd_list_node' },
                 { text: '📡 机场列表', callback_data: 'cmd_list_sub' },
             ],
-            [{ text: '🔙 返回菜单', callback_data: 'cmd_menu' }],
+            [{ text: '🏠 菜单', callback_data: 'cmd_menu' }],
         ],
     };
-
     if (messageId) {
-        await editTelegramMessage(chatId, messageId, message, env, {
-            requestCache,
-            reply_markup: keyboard,
-        });
+        await editTelegramMessage(chatId, messageId, text, env, { requestCache, reply_markup: keyboard });
     } else {
-        await sendTelegramMessage(chatId, message, env, { requestCache, reply_markup: keyboard });
+        await sendTelegramMessage(chatId, text, env, { requestCache, reply_markup: keyboard });
     }
 }
 
-/**
- * 处理 /stats 命令
- */
-async function handleStatsCommand(chatId, userId, env, requestCache = null) {
+async function handleMenuCommand(chatId, env, messageId = null, requestCache = null, userId = null, request = null) {
+    const cache = requestCache || createRequestCache();
+    let text = '🏠 <b>MiSub 运维菜单</b>\n━━━━━━━━━━━━━━';
+    let rows = [];
     try {
-        const userNodes = await getUserNodes(userId, env);
-
-        let subCount = 0;
-        let nodeCount = 0;
-        let enabledCount = 0;
-        const protocolCounts = {};
-
-        userNodes.forEach((node) => {
-            const isSub = /^https?:\/\//i.test(node.url);
-
-            if (isSub) {
-                subCount++;
-            } else {
-                nodeCount++;
-                const protocol = node.url.split('://')[0].toUpperCase();
-                protocolCounts[protocol] = (protocolCounts[protocol] || 0) + 1;
-            }
-
-            if (node.enabled) enabledCount++;
-        });
-
-        const disabledCount = userNodes.length - enabledCount;
-
-        let message = `\uD83D\uDCCA <b>统计信息</b>\n\n`; // 📊
-        message += `资源总数: <b>${userNodes.length}</b>\n`;
-        message += `├─ 订阅源: <b>${subCount}</b>\n`;
-        message += `└─ 手动节点: <b>${nodeCount}</b>\n\n`;
-
-        message += `状态:\n`;
-        message += `\u2705 已启用: <b>${enabledCount}</b>\n`; // ✅
-        message += `\u26D4 已禁用: <b>${disabledCount}</b>\n\n`; // ⛔
-
-        if (Object.keys(protocolCounts).length > 0) {
-            message += `<b>节点协议分布：</b>\n`;
-            Object.entries(protocolCounts)
-                .sort((a, b) => b[1] - a[1])
-                .forEach(([protocol, count]) => {
-                    message += `• ${protocol}: ${count}\n`;
-                });
-        }
-
-        await sendTelegramMessage(chatId, message, env, { requestCache });
+        const ctx = await buildOpsCtx(env, cache, chatId, userId, request);
+        const result = buildMenuResult(ctx);
+        text = result.text;
+        rows = result.reply_markup.inline_keyboard;
     } catch (error) {
-        console.error('[Telegram Push] Stats command failed:', error);
-        await sendTelegramMessage(chatId, `\u274C 获取统计失败: ${error.message}`, env, {
-            requestCache,
-        }); // ❌
+        console.error('[Telegram] menu build failed:', error?.message || error);
+    }
+    rows = [
+        ...rows,
+        [
+            { text: '📁 分组管理', callback_data: 'gmls_node' },
+            { text: '🔗 绑定', callback_data: 'cmd_bind' },
+            { text: '📋 旧列表', callback_data: 'cmd_list_node' },
+        ],
+        [
+            { text: '✅ 全启用', callback_data: 'cmd_enable_all' },
+            { text: '⛔ 全禁用', callback_data: 'cmd_disable_all' },
+            { text: '🗑️ 清空', callback_data: 'confirm_delete_all' },
+        ],
+    ];
+    const keyboard = { inline_keyboard: rows };
+    if (messageId) {
+        await editTelegramMessage(chatId, messageId, text, env, { requestCache: cache, reply_markup: keyboard });
+    } else {
+        await sendTelegramMessage(chatId, text, env, { requestCache: cache, reply_markup: keyboard });
     }
 }
 
@@ -1371,7 +1283,7 @@ async function handleDeleteCommand(chatId, userId, args, env) {
         console.info(`[Telegram Push] User ${userId} deleted ${deletedNames.length} nodes`);
     } catch (error) {
         console.error('[Telegram Push] Delete command failed:', error);
-        await sendTelegramMessage(chatId, `❌ 删除失败: ${error.message}`, env);
+        await sendTelegramMessage(chatId, `❌ 删除失败: ${escapeHtml(error.message)}`, env);
     }
 }
 
@@ -1456,7 +1368,7 @@ async function handleToggleCommand(chatId, userId, args, env, enable) {
         console.error(`[Telegram Push] Toggle command failed:`, error);
         await sendTelegramMessage(
             chatId,
-            `❌ ${enable ? '启用' : '禁用'}失败: ${error.message}`,
+            `❌ ${enable ? '启用' : '禁用'}失败: ${escapeHtml(error.message)}`,
             env
         );
     }
@@ -1494,7 +1406,7 @@ async function handleSearchCommand(chatId, userId, args, env) {
         });
 
         if (results.length === 0) {
-            await sendTelegramMessage(chatId, `🔍 未找到包含 "<b>${keyword}</b>" 的节点`, env);
+            await sendTelegramMessage(chatId, `🔍 未找到包含 "<b>${escapeHtml(keyword)}</b>" 的节点`, env);
             return;
         }
 
@@ -1504,7 +1416,7 @@ async function handleSearchCommand(chatId, userId, args, env) {
             const protocol = node.url.split('://')[0].toUpperCase();
             const status = node.enabled ? '✅' : '⛔';
             const originalIdx = userNodes.indexOf(node) + 1;
-            message += `<b>${originalIdx}.</b> ${status} ${node.name} (${protocol})\n`;
+            message += `<b>${originalIdx}. ${escapeHtml(node.name || '未命名')}</b>\n${status} <code>${escapeHtml(protocol)}</code>\n\n`;
         });
 
         if (results.length > 10) {
@@ -1514,140 +1426,19 @@ async function handleSearchCommand(chatId, userId, args, env) {
         await sendTelegramMessage(chatId, message, env);
     } catch (error) {
         console.error('[Telegram Push] Search command failed:', error);
-        await sendTelegramMessage(chatId, `❌ 搜索失败: ${error.message}`, env);
+        await sendTelegramMessage(chatId, `❌ 搜索失败: ${escapeHtml(error.message)}`, env);
     }
 }
 
 /**
- * 处理 /sub 命令 - 获取订阅链接
+ * 处理 /sub 命令 - 获取订阅链接（委托运维层：全部订阅组、正确链接格式、打码、二维码按钮。
+ * 旧实现拼 /sub/{id} 是错的，且只列公开组。）
  */
-async function handleSubCommand(chatId, args, env, request, requestCache = null) {
-    try {
-        const cache = requestCache || createRequestCache();
-        const profiles = await getCachedProfiles(env, cache);
-        const settings = await getCachedSettings(env, cache);
-
-        // 获取公开的订阅组
-        const publicProfiles = profiles.filter((p) => p.isPublic);
-
-        if (publicProfiles.length === 0) {
-            await sendTelegramMessage(
-                chatId,
-                '🔗 <b>暂无公开订阅组</b>\n\n' + '请在 Web 界面创建订阅组并设为公开',
-                env
-            );
-            return;
-        }
-
-        // 获取基础 URL - 优先使用设置中的域名
-        let baseUrl = settings.custom_domain || settings.publicDomain || '';
-        if (!baseUrl && request?.url) {
-            try {
-                const url = new URL(request.url);
-                baseUrl = `${url.protocol}//${url.host}`;
-            } catch (e) {
-                baseUrl = '';
-            }
-        }
-
-        if (args.length > 0) {
-            // 查找指定订阅组
-            const targetName = args.join(' ').trim().toLowerCase();
-            const profile = publicProfiles.find(
-                (p) =>
-                    p.name.toLowerCase().includes(targetName) || p.id.toLowerCase() === targetName
-            );
-
-            if (!profile) {
-                await sendTelegramMessage(
-                    chatId,
-                    `❌ 未找到名为 "<b>${escapeHtml(args.join(' '))}</b>" 的订阅组`,
-                    env
-                );
-                return;
-            }
-
-            let message = `🔗 <b>${profile.name}</b>\n\n`;
-            if (baseUrl) {
-                message += `订阅链接：\n<code>${baseUrl}/sub/${profile.id}</code>\n\n`;
-                message += `点击链接可复制`;
-            } else {
-                message += `订阅组 ID：<code>${profile.id}</code>\n\n`;
-                message += `💡 请在设置中配置公开域名以获取完整链接`;
-            }
-
-            await sendTelegramMessage(chatId, message, env);
-        } else {
-            // 列出所有公开订阅组
-            let message = `🔗 <b>订阅组列表</b>\n\n`;
-
-            publicProfiles.forEach((profile, i) => {
-                message += `<b>${i + 1}. ${profile.name}</b>\n`;
-                if (baseUrl) {
-                    message += `<code>${baseUrl}/sub/${profile.id}</code>\n\n`;
-                } else {
-                    message += `ID: <code>${profile.id}</code>\n\n`;
-                }
-            });
-
-            if (!baseUrl) {
-                message += `💡 请在设置中配置公开域名`;
-            } else {
-                message += `💡 使用 /sub <名称> 获取指定订阅`;
-            }
-
-            await sendTelegramMessage(chatId, message, env);
-        }
-    } catch (error) {
-        console.error('[Telegram Push] Sub command failed:', error);
-        await sendTelegramMessage(chatId, `❌ 获取订阅失败: ${escapeHtml(error.message)}`, env);
-    }
-}
-
-/**
- * 处理订阅获取 - 简化版（用于快捷菜单，不需要 request）
- */
-async function handleSubCommandSimple(chatId, env, requestCache = null) {
-    try {
-        const cache = requestCache || createRequestCache();
-        const profiles = await getCachedProfiles(env, cache);
-        const settings = await getCachedSettings(env, cache);
-
-        // 获取公开的订阅组
-        const publicProfiles = profiles.filter((p) => p.isPublic);
-
-        if (publicProfiles.length === 0) {
-            await sendTelegramMessage(
-                chatId,
-                '🔗 <b>暂无公开订阅组</b>\n\n' + '请在 Web 界面创建订阅组并设为公开',
-                env
-            );
-            return;
-        }
-
-        // 尝试从设置中获取域名
-        const customDomain = settings.custom_domain || settings.publicDomain || '';
-
-        let message = '🔗 <b>订阅组列表</b>\n\n';
-
-        publicProfiles.forEach((profile, i) => {
-            message += `<b>${i + 1}. ${profile.name}</b>\n`;
-            message += `ID: <code>${profile.id}</code>\n`;
-            if (customDomain) {
-                message += `链接: <code>${customDomain}/sub/${profile.id}</code>\n`;
-            }
-            message += '\n';
-        });
-
-        if (!customDomain) {
-            message += '💡 请使用 /sub 命令获取完整链接';
-        }
-
-        await sendTelegramMessage(chatId, message, env);
-    } catch (error) {
-        console.error('[Telegram Push] Sub command simple failed:', error);
-        await sendTelegramMessage(chatId, `❌ 获取订阅失败: ${escapeHtml(error.message)}`, env);
-    }
+async function handleSubCommand(chatId, args, env, request, requestCache = null, userId = null) {
+    const cache = requestCache || createRequestCache();
+    const ctx = await buildOpsCtx(env, cache, chatId, userId, request);
+    const result = await handleOpsCommand(ctx, parseOpsCommand(`/sub ${args.join(' ')}`.trim()));
+    await sendOpsResult(chatId, result, env, cache);
 }
 
 /**
@@ -1699,7 +1490,7 @@ async function handleRenameCommand(chatId, userId, args, env) {
 
         await sendTelegramMessage(
             chatId,
-            `✅ <b>重命名成功</b>\n\n` + `原名称：${oldName}\n` + `新名称：${newName}`,
+            `✅ 重命名成功：${escapeHtml(oldName)} → ${escapeHtml(newName)}`,
             env
         );
     } catch (error) {
@@ -1759,26 +1550,32 @@ async function handleInfoCommand(chatId, userId, args, env) {
             }
         } catch {}
 
-        let message = `📄 <b>节点详情 #${idx + 1}</b>\n\n`;
-        message += `<b>名称：</b>${node.name}\n`;
-        message += `<b>协议：</b>${protocol}\n`;
-        message += `<b>状态：</b>${status}\n`;
-        message += `<b>ID：</b><code>${node.id}</code>\n`;
-        message += `<b>添加：</b>${createdAt}\n`;
+        const cfg = await getTelegramPushConfig(env);
+        let message = `📄 <b>详情 #${idx + 1} · ${escapeHtml(node.name || '未命名')}</b>\n━━━━━━━━━━━━━━\n`;
+        message += `协议：<code>${escapeHtml(protocol)}</code>\n`;
+        message += `状态：${status}\n`;
+        message += `服务器：${spoiler(serverInfo, cfg.spoiler_sensitive !== false)}\n`;
+        message += `<blockquote expandable>ID：${escapeHtml(node.id || '')}\n添加：${escapeHtml(createdAt)}</blockquote>`;
 
-        // 操作按钮
+        // 操作按钮：回调序号按类型过滤列表（与列表详情一致），不能用混排序号
+        const isSubItem = /^https?:\/\//i.test(node.url || '');
+        const typedList = userNodes.filter((n) =>
+            isSubItem ? /^https?:\/\//i.test(n.url || '') : !/^https?:\/\//i.test(n.url || '')
+        );
+        const typedIdx = typedList.findIndex((n) => n.id === node.id);
+        const kind = isSubItem ? 'sub' : 'node';
         const keyboard = {
             inline_keyboard: [
                 [
-                    { text: '📋 复制链接', callback_data: `copy_node_${idx}` },
+                    { text: '📋 复制链接', callback_data: `copy_${kind}_${typedIdx}` },
                     {
                         text: node.enabled ? '⛔ 禁用' : '✅ 启用',
-                        callback_data: `toggle_node_${idx}`,
+                        callback_data: `toggle_${kind}_${typedIdx}`,
                     },
                 ],
                 [
-                    { text: '✏️ 重命名', callback_data: `prompt_rename_${idx}` },
-                    { text: '🗑️ 删除', callback_data: `confirm_delete_${idx}` },
+                    { text: '✏️ 重命名', callback_data: `prompt_rename_${kind}_${typedIdx}` },
+                    { text: '🗑️ 删除', callback_data: `confirm_delete_${kind}_${typedIdx}` },
                 ],
             ],
         };
@@ -1836,13 +1633,13 @@ async function handleCopyCommand(chatId, userId, args, env) {
             const node = userNodes[indicesToCopy[0]];
             await sendTelegramMessage(
                 chatId,
-                `📋 <b>${node.name}</b>\n\n<code>${node.url}</code>\n\n点击上方链接可复制`,
+                `📋 <b>${escapeHtml(node.name || '未命名')}</b>\n\n${spoiler(node.url, (await getTelegramPushConfig(env)).spoiler_sensitive !== false)}\n\n点开打码区域可复制`,
                 env
             );
         } else {
             await sendTelegramMessage(
                 chatId,
-                `📋 <b>已复制 ${indicesToCopy.length} 个节点链接</b>\n\n<code>${links}</code>`,
+                `📋 <b>已复制 ${indicesToCopy.length} 个节点链接</b>\n\n${spoiler(links, (await getTelegramPushConfig(env)).spoiler_sensitive !== false)}`,
                 env
             );
         }
@@ -1897,12 +1694,14 @@ async function handleExportCommand(chatId, userId, args, env) {
 
             // 分块发送
             const chunkSize = 3000;
+            const cfg = await getTelegramPushConfig(env);
             for (let i = 0; i < content.length; i += chunkSize) {
                 const chunk = content.substring(i, i + chunkSize);
-                await sendTelegramMessage(chatId, `<code>${chunk}</code>`, env);
+                await sendTelegramMessage(chatId, spoiler(chunk, cfg.spoiler_sensitive !== false), env);
             }
         } else {
-            message += `<code>${content}</code>`;
+            const cfg = await getTelegramPushConfig(env);
+            message += spoiler(content, cfg.spoiler_sensitive !== false);
             await sendTelegramMessage(chatId, message, env);
         }
 
@@ -1970,7 +1769,7 @@ async function handleImportCommand(chatId, userId, args, env) {
                     nodeUrls = extractNodeUrls(content);
                 }
             } catch (fetchError) {
-                await sendTelegramMessage(chatId, `❌ 获取订阅失败: ${fetchError.message}`, env);
+                await sendTelegramMessage(chatId, `❌ 获取订阅失败: ${escapeHtml(fetchError.message)}`, env);
                 return;
             }
         } else {
@@ -2008,7 +1807,7 @@ async function handleImportCommand(chatId, userId, args, env) {
             addedNodes.push(node);
         }
 
-        await storageAdapter.put(KV_KEY_SUBS, allSubscriptions);
+        await storageAdapter.putAllSubscriptions(allSubscriptions); // D1 逐行存储，不能写 legacy main 行
 
         await sendTelegramMessage(
             chatId,
@@ -2169,7 +1968,7 @@ async function handleDupCommand(chatId, userId, args, env) {
 
             duplicates.slice(0, 5).forEach(({ idx, node, originalIdx }) => {
                 message += `• #${idx + 1} 与 #${originalIdx + 1} 重复\n`;
-                message += `  ${node.name}\n`;
+                message += `  ${escapeHtml(node.name || '未命名')}\n`;
             });
 
             if (duplicates.length > 5) {
@@ -2215,7 +2014,7 @@ async function handleBindCommand(chatId, userId, args, env, requestCache = null)
             const currentProfileId = getUserBoundProfileId(config, userId);
             if (currentProfileId) {
                 const current = profiles.find((p) => p.id === currentProfileId);
-                message += current ? `<b>${current.name}</b>` : '(已失效)';
+                message += current ? `<b>${escapeHtml(current.name || '未命名')}</b>` : '(已失效)';
             } else {
                 message += '无';
             }
@@ -2223,7 +2022,7 @@ async function handleBindCommand(chatId, userId, args, env, requestCache = null)
             message += '\n\n可用订阅组:\n';
             profiles.forEach((p, i) => {
                 const isCurrent = p.id === currentProfileId;
-                message += `${isCurrent ? '✅' : ''} ${i + 1}. ${p.name}\n`;
+                message += `${isCurrent ? '✅' : ''} ${i + 1}. ${escapeHtml(p.name || '未命名')}\n`;
             });
             message += '\n用法: /bind [序号]';
 
@@ -2267,7 +2066,7 @@ async function handleBindCommand(chatId, userId, args, env, requestCache = null)
         await sendTelegramMessage(
             chatId,
             `✅ <b>绑定成功</b>\n\n` +
-                `已绑定到: <b>${targetProfile.name}</b>\n\n` +
+                `已绑定到: <b>${escapeHtml(targetProfile.name || '未命名')}</b>\n\n` +
                 `之后添加的节点将自动关联到此订阅组`,
             env,
             { requestCache }
@@ -2421,12 +2220,11 @@ async function handleNodeInput(chatId, text, userId, env, requestCache = null, o
                 verifySubs.some((s) => s.id === added.id)
             );
             if (!isVerified) {
-                console.warn('[Telegram Push] KV Verification failed');
-                throw new Error('KV Write Verification Failed. Please try again.');
+                // KV 最终一致性下刚写入可能读不到：只警告，不把已成功的导入报成失败
+                console.warn('[Telegram Push] KV read-your-writes check not yet visible');
             }
         } catch (verifyError) {
-            console.error('[Telegram Push] KV Verification error:', verifyError);
-            if (verifyError.message.includes('Verification Failed')) throw verifyError;
+            console.warn('[Telegram Push] KV Verification check skipped:', verifyError?.message);
         }
 
         // 4. 自动关联到订阅组 (分类处理)
@@ -2550,11 +2348,11 @@ async function handleCommand(chatId, text, userId, env, request, requestCache = 
             break;
 
         case '/help':
-            await handleHelpCommand(chatId, env);
+            await handleHelpCommand(chatId, env, requestCache);
             break;
 
         case '/menu':
-            await handleMenuCommand(chatId, env, null, requestCache);
+            await handleMenuCommand(chatId, env, null, requestCache, userId, request);
             break;
 
         case '/list':
@@ -2596,7 +2394,7 @@ async function handleCommand(chatId, text, userId, env, request, requestCache = 
 
         case '/sub':
         case '/subscription':
-            await handleSubCommand(chatId, args, env, request, requestCache);
+            await handleSubCommand(chatId, args, env, request, requestCache, userId);
             break;
 
         case '/rename':
@@ -2712,12 +2510,7 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
             const rest = data.slice(5);
             const sep = rest.indexOf('_');
             const type = rest.slice(0, sep);
-            let name = rest.slice(sep + 1);
-            try {
-                name = decodeURIComponent(name);
-            } catch {
-                /* 保持原样 */
-            }
+            const name = await resolveGroupCallbackName(type, rest.slice(sep + 1), userId, env);
             await answerCallbackQuery(callbackQuery.id, '', env);
             await handleGroupActions(chatId, userId, env, messageId, type, name, requestCache);
             return createJsonResponse({ ok: true });
@@ -2736,12 +2529,7 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
             const rest = data.slice(5);
             const sep = rest.indexOf('_');
             const type = rest.slice(0, sep);
-            let name = rest.slice(sep + 1);
-            try {
-                name = decodeURIComponent(name);
-            } catch {
-                /* 保持原样 */
-            }
+            const name = await resolveGroupCallbackName(type, rest.slice(sep + 1), userId, env);
             await answerCallbackQuery(callbackQuery.id, '', env);
             await editTelegramMessage(
                 chatId,
@@ -2757,7 +2545,7 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                             [
                                 {
                                     text: '🔙 返回',
-                                    callback_data: `gmgr_${type}_${encodeURIComponent(name).slice(0, 40)}`,
+                                    callback_data: `gmgr_${type}_${rest.slice(sep + 1)}`,
                                 },
                             ],
                         ],
@@ -2773,12 +2561,7 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
             const rest = data.slice(5);
             const sep = rest.indexOf('_');
             const type = rest.slice(0, sep);
-            let name = rest.slice(sep + 1);
-            try {
-                name = decodeURIComponent(name);
-            } catch {
-                /* 保持原样 */
-            }
+            const name = await resolveGroupCallbackName(type, rest.slice(sep + 1), userId, env);
             const n = await applyGroupOperation(
                 chatId,
                 userId,
@@ -2799,12 +2582,7 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
             const rest = data.slice(5);
             const sep = rest.indexOf('_');
             const type = rest.slice(0, sep);
-            let name = rest.slice(sep + 1);
-            try {
-                name = decodeURIComponent(name);
-            } catch {
-                /* 保持原样 */
-            }
+            const name = await resolveGroupCallbackName(type, rest.slice(sep + 1), userId, env);
             const n = await applyGroupOperation(
                 chatId,
                 userId,
@@ -2826,16 +2604,7 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
             const sep = rest.indexOf('_');
             const type = rest.slice(0, sep);
             const raw = rest.slice(sep + 1);
-            let groupFilter = null;
-            if (raw === '__all__') groupFilter = null;
-            else if (raw === '__none__') groupFilter = '__none__';
-            else {
-                try {
-                    groupFilter = decodeURIComponent(raw);
-                } catch {
-                    groupFilter = raw;
-                }
-            }
+            const groupFilter = await resolveGroupCallbackName(type, raw, userId, env);
 
             await answerCallbackQuery(callbackQuery.id, '', env);
             await handleListCommand(
@@ -2857,16 +2626,23 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
             const parts = data.replace('list_page_', '').split('_');
             let type = 'all';
             let page = 0;
-
-            if (parts.length === 2 && isNaN(parseInt(parts[0]))) {
+            let groupFilter = null;
+            if (parts.length >= 2 && isNaN(parseInt(parts[0]))) {
                 type = parts[0];
                 page = parseInt(parts[1]);
+                const code = parts[2] || 'all';
+                groupFilter =
+                    code === 'all'
+                        ? null
+                        : code === 'none'
+                          ? '__none__'
+                          : await resolveGroupCallbackName(type, code, userId, env);
             } else {
                 page = parseInt(parts[0]);
             }
 
-            await answerCallbackQuery(callbackQuery.id, '', env);
-            await handleListCommand(chatId, userId, env, page, type, messageId, requestCache);
+            await answerCallbackQuery(callbackQuery.id, '', env, false, requestCache);
+            await handleListCommand(chatId, userId, env, page, type, messageId, requestCache, groupFilter);
             return createJsonResponse({ ok: true });
         }
 
@@ -2874,7 +2650,7 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
         switch (data) {
             case 'cmd_menu':
                 await answerCallbackQuery(callbackQuery.id, '', env);
-                await handleMenuCommand(chatId, env, messageId, requestCache);
+                await handleMenuCommand(chatId, env, messageId, requestCache, userId, request);
                 break;
 
             case 'cmd_list_node':
@@ -2891,15 +2667,17 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                 await answerCallbackQuery(callbackQuery.id, '', env);
                 await handleStatsCommand(chatId, userId, env, requestCache);
                 break;
-            case 'cmd_sub':
-                await answerCallbackQuery(callbackQuery.id, '', env);
-                // 获取订阅 - 不需要 request，直接列出订阅组
-                await handleSubCommandSimple(chatId, env, requestCache);
+            case 'cmd_sub': {
+                await answerCallbackQuery(callbackQuery.id, '', env, false, requestCache);
+                const ctx = await buildOpsCtx(env, requestCache, chatId, userId, request);
+                const result = await handleOpsCommand(ctx, parseOpsCommand('/profiles'));
+                await sendOpsResult(chatId, result, env, requestCache, messageId);
                 break;
+            }
 
             case 'cmd_help':
                 await answerCallbackQuery(callbackQuery.id, '', env);
-                await handleHelpCommand(chatId, env);
+                await handleHelpCommand(chatId, env, requestCache);
                 break;
 
             case 'cmd_export':
@@ -3066,13 +2844,12 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                     const protocol = (node.url || '').split('://')[0].toUpperCase();
                     const typeLabel = type === 'sub' ? '订阅' : '节点';
 
-                    let message = `📋 <b>${typeLabel} #${idx + 1}</b>\n\n`;
-                    message += `名称: ${escapeHtml(node.name || '未命名')}\n`;
-                    message += `协议: ${protocol}\n`;
-                    message += `状态: ${node.enabled ? '✅ 启用' : '⛔ 禁用'}\n`;
-
+                    let message = `📋 <b>${typeLabel} #${idx + 1} · ${escapeHtml(node.name || '未命名')}</b>\n━━━━━━━━━━━━━━\n`;
+                    message += `协议：<code>${escapeHtml(protocol)}</code>\n`;
+                    message += `状态：${node.enabled ? '✅ 启用' : '⛔ 禁用'}\n`;
+                    if (node.group) message += `分组：📁 ${escapeHtml(node.group)}\n`;
                     if (boundProfile) {
-                        message += `订阅组: ${isInProfile ? '🔗 已关联' : '未关联'}\n`;
+                        message += `订阅组：${isInProfile ? '🔗 已关联' : '未关联'}（${escapeHtml(boundProfile.name || '')}）\n`;
                     }
 
                     // 构建操作按钮
@@ -3151,14 +2928,14 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                             }
                             await answerCallbackQuery(
                                 callbackQuery.id,
-                                `已添加到 ${profile.name}`,
+                                `已添加到 ${escapeHtml(profile.name || '未命名')}`,
                                 env
                             );
                             // 刷新操作面板
                             await editTelegramMessage(
                                 chatId,
                                 messageId,
-                                `✅ 节点 #${idx + 1} 已添加到 <b>${profile.name}</b>`,
+                                `✅ 节点 #${idx + 1} 已添加到 <b>${escapeHtml(profile.name || '未命名')}</b>`,
                                 env
                             );
                         }
@@ -3189,13 +2966,13 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                             await storageAdapter.putAllProfiles(profiles);
                             await answerCallbackQuery(
                                 callbackQuery.id,
-                                `已从 ${profile.name} 移除`,
+                                `已从 ${escapeHtml(profile.name || '未命名')} 移除`,
                                 env
                             );
                             await editTelegramMessage(
                                 chatId,
                                 messageId,
-                                `✅ 节点 #${idx + 1} 已从 <b>${profile.name}</b> 移除`,
+                                `✅ 节点 #${idx + 1} 已从 <b>${escapeHtml(profile.name || '未命名')}</b> 移除`,
                                 env
                             );
                         }
@@ -3227,13 +3004,13 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                             }
                             await answerCallbackQuery(
                                 callbackQuery.id,
-                                `已添加到 ${profile.name}`,
+                                `已添加到 ${escapeHtml(profile.name || '未命名')}`,
                                 env
                             );
                             await editTelegramMessage(
                                 chatId,
                                 messageId,
-                                `✅ 订阅 #${idx + 1} 已添加到 <b>${profile.name}</b>`,
+                                `✅ 订阅 #${idx + 1} 已添加到 <b>${escapeHtml(profile.name || '未命名')}</b>`,
                                 env
                             );
                         }
@@ -3264,13 +3041,13 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                             await storageAdapter.putAllProfiles(profiles);
                             await answerCallbackQuery(
                                 callbackQuery.id,
-                                `已从 ${profile.name} 移除`,
+                                `已从 ${escapeHtml(profile.name || '未命名')} 移除`,
                                 env
                             );
                             await editTelegramMessage(
                                 chatId,
                                 messageId,
-                                `✅ 订阅 #${idx + 1} 已从 <b>${profile.name}</b> 移除`,
+                                `✅ 订阅 #${idx + 1} 已从 <b>${escapeHtml(profile.name || '未命名')}</b> 移除`,
                                 env
                             );
                         }
@@ -3285,19 +3062,33 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
 
                     if (idx >= 0 && idx < subs.length) {
                         const subUrl = subs[idx].url;
-                        await answerCallbackQuery(callbackQuery.id, '已发送', env);
+                        const cfg = await getTelegramPushConfig(env, requestCache);
+                        await answerCallbackQuery(callbackQuery.id, '已发送', env, false, requestCache);
                         await sendTelegramMessage(
                             chatId,
-                            `📋 <b>订阅链接</b>\n\n<code>${escapeHtml(subUrl)}</code>`,
-                            env
+                            `📋 <b>${escapeHtml(subs[idx].name || '订阅链接')}</b>\n\n${spoiler(subUrl, cfg.spoiler_sensitive !== false)}`,
+                            env,
+                            { requestCache }
                         );
                     } else {
                         await answerCallbackQuery(callbackQuery.id, '对象不存在', env, true);
                     }
                 } else if (data.startsWith('copy_node_')) {
                     const idx = parseInt(data.replace('copy_node_', ''));
-                    await answerCallbackQuery(callbackQuery.id, '', env);
-                    await handleCopyCommand(chatId, userId, [(idx + 1).toString()], env);
+                    const allNodes = await getUserNodes(userId, env);
+                    const nodes = allNodes.filter((n) => !/^https?:\/\//i.test(n.url || ''));
+                    if (idx >= 0 && idx < nodes.length) {
+                        const cfg = await getTelegramPushConfig(env, requestCache);
+                        await answerCallbackQuery(callbackQuery.id, '已发送', env, false, requestCache);
+                        await sendTelegramMessage(
+                            chatId,
+                            `📋 <b>${escapeHtml(nodes[idx].name || '节点链接')}</b>\n\n${spoiler(nodes[idx].url, cfg.spoiler_sensitive !== false)}`,
+                            env,
+                            { requestCache }
+                        );
+                    } else {
+                        await answerCallbackQuery(callbackQuery.id, '对象不存在', env, true, requestCache);
+                    }
                 } else if (data.startsWith('toggle_node_') || data.startsWith('toggle_sub_')) {
                     const isSub = data.startsWith('toggle_sub_');
                     const idx = parseInt(data.replace(isSub ? 'toggle_sub_' : 'toggle_node_', ''));
@@ -3369,8 +3160,8 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                     } else {
                         await answerCallbackQuery(callbackQuery.id, '对象不存在', env, true);
                     }
-                } else if (data.startsWith('confirm_delete_')) {
-                    // Handles: confirm_delete_node_{idx}, confirm_delete_sub_{idx}, confirm_delete_{idx}
+                } else if (data.startsWith('confirm_delete_') && data !== 'confirm_delete_all') {
+                    // 直接进运维二次确认（旧流程还要再点一层 do_delete，双重确认）
                     let type = 'node';
                     let idxStr = '';
                     if (data.startsWith('confirm_delete_sub_')) {
@@ -3383,24 +3174,13 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                         idxStr = data.replace('confirm_delete_', '');
                     }
                     const idx = parseInt(idxStr);
-
-                    const confirmKeyboard = {
-                        inline_keyboard: [
-                            [
-                                { text: '⚠️ 确认删除', callback_data: `do_delete_${type}_${idx}` },
-                                { text: '❌ 取消', callback_data: 'cancel_action' },
-                            ],
-                        ],
-                    };
-                    await editTelegramMessage(
-                        chatId,
-                        messageId,
-                        '⚠️ <b>确认删除此对象吗？</b>\n此操作无法撤销。',
-                        env,
-                        {
-                            reply_markup: confirmKeyboard,
-                        }
-                    );
+                    const ctx = await buildOpsCtx(env, requestCache, chatId, userId, request);
+                    const result = await requestWriteTool(ctx, 'delete_item', {
+                        kind: type,
+                        target: `#${idx + 1}`,
+                    });
+                    await answerCallbackQuery(callbackQuery.id, '', env, false, requestCache);
+                    await sendOpsResult(chatId, result, env, requestCache);
                 } else if (data.startsWith('do_delete_')) {
                     // Handles: do_delete_node_{idx}, do_delete_sub_{idx}, do_delete_{idx}
                     let type = 'node';
@@ -3471,7 +3251,6 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                         await answerCallbackQuery(callbackQuery.id, '对象不存在', env, true);
                     }
                 } else if (data.startsWith('prompt_rename_')) {
-                    // Handles: prompt_rename_node_{idx}, prompt_rename_sub_{idx}, prompt_rename_{idx}
                     let type = 'node';
                     let idxStr = '';
                     if (data.startsWith('prompt_rename_sub_')) {
@@ -3484,30 +3263,13 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
                         idxStr = data.replace('prompt_rename_', '');
                     }
                     const idx = parseInt(idxStr);
-
-                    // Store state? Ideally use ForceReply.
-                    // Simplified: Just tell user command
-                    const cmdPrefix = type === 'sub' ? '/set_sub_name' : '/rename';
-                    // Wait, do we have /set_sub_name? Probably not.
-                    // If no command exists for renaming subs via bot, we might need to add one or just say "Not supported via bot yet".
-                    // But for now, let's assume rename is only for nodes or implemented generically.
-                    // Checking implementation: handleRenameCommand usually takes indices.
-
-                    if (type === 'sub') {
-                        await answerCallbackQuery(
-                            callbackQuery.id,
-                            '暂不支持在 Bot 中重命名订阅',
-                            env,
-                            true
-                        );
-                    } else {
-                        await answerCallbackQuery(callbackQuery.id, '请发送新名称', env);
-                        await sendTelegramMessage(
-                            chatId,
-                            `请回复以下格式重命名:\n<code>/rename ${idx + 1} 新名称</code>`,
-                            env
-                        );
-                    }
+                    await answerCallbackQuery(callbackQuery.id, '请发送新名称', env, false, requestCache);
+                    await sendTelegramMessage(
+                        chatId,
+                        `✏️ 发送下面格式重命名（序号按${type === 'sub' ? '订阅源' : '手动节点'}编号）：\n<code>${type === 'sub' ? '/subs' : '/nodes'} rename ${idx + 1} 新名称</code>`,
+                        env,
+                        { requestCache }
+                    );
                 } else if (data.startsWith('bind_profile_')) {
                     // 绑定订阅组
                     const profileId = data.replace('bind_profile_', '');
@@ -3526,13 +3288,13 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
 
                         await answerCallbackQuery(
                             callbackQuery.id,
-                            `已绑定: ${targetProfile.name}`,
+                            `已绑定: ${escapeHtml(targetProfile.name || '未命名')}`,
                             env
                         );
                         await editTelegramMessage(
                             chatId,
                             messageId,
-                            `✅ <b>绑定成功</b>\n\n已绑定到: <b>${targetProfile.name}</b>`,
+                            `✅ <b>绑定成功</b>\n\n已绑定到: <b>${escapeHtml(targetProfile.name || '未命名')}</b>`,
                             env,
                             { requestCache }
                         );
@@ -3610,6 +3372,42 @@ function isLegacyWriteCallback(data) {
     );
 }
 
+/** 旧写回调的人话摘要（确认框里不能只显示 callback_data）。 */
+async function describeLegacyCallback(ctx, data) {
+    const subs = ctx.subscriptions || [];
+    const nodes = subs.filter((i) => !/^https?:\/\//i.test(i.url || ''));
+    const airports = subs.filter((i) => /^https?:\/\//i.test(i.url || ''));
+    const nameOf = (list, idx) => list[Number(idx)]?.name || `#${Number(idx) + 1}`;
+    let m;
+    if ((m = data.match(/^toggle_(sub|node)_(\d+)$/)))
+        return `${m[1] === 'sub' ? '切换订阅源' : '切换节点'}「${nameOf(m[1] === 'sub' ? airports : nodes, m[2])}」启停状态`;
+    if ((m = data.match(/^do_delete_(sub|node)_(\d+)$/)))
+        return `删除${m[1] === 'sub' ? '订阅源' : '节点'}「${nameOf(m[1] === 'sub' ? airports : nodes, m[2])}」`;
+    if ((m = data.match(/^do_delete_(\d+)$/))) return `删除「${nameOf(subs, m[1])}」`;
+    if (data === 'do_delete_all') return '清空全部订阅源与节点';
+    if (data === 'cmd_enable_all') return '启用全部节点';
+    if (data === 'cmd_disable_all') return '停用全部节点';
+    if (data === 'cmd_dup_clean') return '清理重复节点';
+    if ((m = data.match(/^(link|unlink)_(\d+)_(\d+)$/))) {
+        const profile = (ctx.profiles || [])[Number(m[2])];
+        return `${m[1] === 'link' ? '把节点加入' : '把节点移出'}订阅组「${profile?.name || `#${Number(m[2]) + 1}`}」`;
+    }
+    if ((m = data.match(/^bind_profile_(.+)$/))) {
+        const profile =
+            (ctx.profiles || []).find((p) => p.id === m[1]) ||
+            (ctx.profiles || [])[Number(m[1])];
+        return `绑定订阅组「${profile?.name || m[1]}」`;
+    }
+    if (data === 'unbind_profile') return '解绑订阅组';
+    if ((m = data.match(/^(gmcl|gmrm)_(sub|node)_(.+)$/))) {
+        const group = await resolveGroupCallbackName(m[2], m[3], ctx.userId, ctx.env);
+        return m[1] === 'gmcl'
+            ? `清空分组「${group}」的归属（成员变为未分组）`
+            : `删除分组「${group}」及其全部成员`;
+    }
+    return data;
+}
+
 /** 组装 telegram-ops 的 ctx：数据走本请求缓存，写回与清缓存复用旧链路。 */
 async function buildOpsCtx(env, cache, chatId, userId, request, context = null) {
     const [settings, adapter] = await Promise.all([
@@ -3618,19 +3416,34 @@ async function buildOpsCtx(env, cache, chatId, userId, request, context = null) 
     ]);
     await getCachedSubscriptions(env, cache);
     await getCachedProfiles(env, cache);
+    const opsConfig = resolveTelegramOpsConfig(settings, env);
+    let origin = '';
+    try {
+        origin = request ? new URL(request.url).origin : '';
+    } catch { /* ignore */ }
+    const customDomain = String(settings.custom_domain || settings.publicDomain || '').trim();
+    if (customDomain) {
+        origin = /^https?:\/\//i.test(customDomain) ? customDomain.replace(/\/+$/, '') : `https://${customDomain}`;
+    }
     const ctx = {
         env,
         settings,
         adapter,
         chatId,
         userId,
-        allowImport: resolveTelegramOpsConfig(settings, env).ops.allowImport,
+        origin,
+        spoilerSensitive: opsConfig.ops.spoilerSensitive,
+        allowImport: opsConfig.ops.allowImport,
         waitUntil:
             context && typeof context.waitUntil === 'function'
                 ? context.waitUntil.bind(context)
                 : undefined,
         persistSubscriptions: () => persistCachedSubscriptions(env, cache),
         persistProfiles: () => persistCachedProfiles(env, cache),
+        persistSettings: async (nextSettings) => {
+            cache.settings = nextSettings;
+            await adapter.put(KV_KEY_SETTINGS, nextSettings);
+        },
         clearCaches: () => clearAllNodeCaches(adapter),
         executeLegacy: async (tool, args) => {
             if (tool === 'legacy_command') {
@@ -3655,7 +3468,7 @@ async function buildOpsCtx(env, cache, chatId, userId, request, context = null) 
                     cache
                 );
             }
-            return { text: '✅ 已执行。' };
+            return { text: '✅ 已确认并执行（结果见上方消息）。', legacyHandled: true };
         },
     };
     Object.defineProperty(ctx, 'subscriptions', {
@@ -3673,12 +3486,49 @@ async function buildOpsCtx(env, cache, chatId, userId, request, context = null) 
     return ctx;
 }
 
-async function sendOpsResult(chatId, result, env, cache) {
-    if (!result?.text) return;
-    await sendTelegramMessage(chatId, result.text, env, {
-        requestCache: cache,
-        ...(result.reply_markup ? { reply_markup: result.reply_markup } : {}),
-    });
+/**
+ * 发送运维结果：文本/卡片、文件（备份）、图片（二维码）。
+ * 发送失败时再补发一条简短错误提示，绝不静默。
+ */
+async function sendOpsResult(chatId, result, env, cache, messageId = null) {
+    if (!result) return { ok: false, error: '空结果' };
+    let sent = { ok: true };
+    if (result.document) {
+        sent = await sendTelegramDocument(chatId, result.document, env, cache);
+        if (sent.ok && result.text) {
+            await sendTelegramMessage(chatId, result.text, env, {
+                requestCache: cache,
+                ...(result.reply_markup ? { reply_markup: result.reply_markup } : {}),
+            });
+        }
+    } else if (result.photo) {
+        sent = await sendTelegramPhoto(chatId, result.photo, env, cache);
+        if (!sent.ok && result.text) {
+            sent = await sendTelegramMessage(chatId, result.text, env, {
+                requestCache: cache,
+                ...(result.reply_markup ? { reply_markup: result.reply_markup } : {}),
+            });
+        }
+    } else if (result.text) {
+        const options = {
+            requestCache: cache,
+            ...(result.reply_markup ? { reply_markup: result.reply_markup } : {}),
+        };
+        sent =
+            result.edit && messageId
+                ? await editTelegramMessage(chatId, messageId, result.text, env, options)
+                : await sendTelegramMessage(chatId, result.text, env, options);
+    }
+    if (!sent.ok) {
+        console.error('[Telegram Ops] send result failed:', sent.error);
+        await sendTelegramMessage(
+            chatId,
+            `⚠️ 回复发送失败（${escapeHtml(String(sent.error || '未知错误').slice(0, 80))}），操作本身可能已执行，请用 /status 核对。`,
+            env,
+            { requestCache: cache }
+        ).catch(() => {});
+    }
+    return sent;
 }
 
 /** 确认/取消回调：校验白名单已在入口完成，这里再校验令牌与操作者一致。 */
@@ -3715,16 +3565,22 @@ async function handleOpsConfirmCallback(
         await answerCallbackQuery(callbackQuery.id, consumed.reason, env, true);
         return createJsonResponse({ ok: true });
     }
-    await answerCallbackQuery(callbackQuery.id, '执行中…', env);
+    await answerCallbackQuery(callbackQuery.id, '执行中…', env, false, cache);
     try {
         const result = await executeWriteTool(ctx, consumed.record.action, consumed.record.args);
-        if (result.legacyHandled) {
-            await editTelegramMessage(chatId, messageId, '✅ 已确认并执行。', env, {
+        if (result.document || result.photo) {
+            await editTelegramMessage(chatId, messageId, '✅ 已确认，文件/图片见下方。', env, {
+                requestCache: cache,
+            });
+            await sendOpsResult(chatId, result, env, cache);
+        } else if (result.legacyHandled) {
+            await editTelegramMessage(chatId, messageId, result.text || '✅ 已确认并执行。', env, {
                 requestCache: cache,
             });
         } else {
             await editTelegramMessage(chatId, messageId, result.text, env, {
                 requestCache: cache,
+                ...(result.reply_markup ? { reply_markup: result.reply_markup } : {}),
             });
         }
         const opsConfig = resolveTelegramOpsConfig(await getCachedSettings(env, cache), env);
@@ -3746,7 +3602,7 @@ async function handleOpsConfirmCallback(
         await editTelegramMessage(
             chatId,
             messageId,
-            '❌ 执行失败，请稍后重试或在网页端操作。',
+            `❌ 执行失败：${escapeHtml(String(error?.message || '未知错误').slice(0, 160))}\n请核对后重试，或在网页端操作。`,
             env,
             {
                 requestCache: cache,
@@ -3762,8 +3618,11 @@ async function handleOpsConfirmCallback(
  * 主 Webhook 处理函数
  */
 export async function handleTelegramWebhook(request, env, context = null) {
+    let adminChatId = null;
+    let webhookCache = null;
     try {
         const requestCache = createRequestCache();
+        webhookCache = requestCache;
         // 获取配置
         const config = await getTelegramPushConfig(env, requestCache);
 
@@ -3796,11 +3655,36 @@ export async function handleTelegramWebhook(request, env, context = null) {
             const callbackQuery = update.callback_query;
             const chatId = callbackQuery.message?.chat?.id;
             const userId = callbackQuery.from?.id;
-            // 非管理员白名单：一律忽略不回，webhook 仍 200 防重试风暴
+            // 非管理员白名单：一律忽略不回，webhook 仍 200 防重试风暴（只记审计，不记内容）
             if (!isAdminOperator({ chatId, userId }, opsConfig)) {
+                const adapter = await getCachedStorageAdapter(env, requestCache);
+                await recordOpsAudit(
+                    { adapter, chatId, userId, env, settings },
+                    'webhook:callback',
+                    'denied',
+                    {}
+                ).catch(() => {});
                 return createJsonResponse({ ok: true });
             }
+            adminChatId = chatId;
             const data = String(callbackQuery.data || '');
+            if (data === 'noop') {
+                await answerCallbackQuery(callbackQuery.id, '', env, false, requestCache);
+                return createJsonResponse({ ok: true });
+            }
+            if (data.startsWith('opn:')) {
+                const ctx = await buildOpsCtx(env, requestCache, chatId, userId, request, context);
+                await answerCallbackQuery(callbackQuery.id, '', env, false, requestCache);
+                const result = await handleOpsNav(ctx, data);
+                await sendOpsResult(
+                    chatId,
+                    result,
+                    env,
+                    requestCache,
+                    callbackQuery.message?.message_id
+                );
+                return createJsonResponse({ ok: true });
+            }
             if (data.startsWith('ops_c:') || data.startsWith('ops_x:')) {
                 return await handleOpsConfirmCallback(
                     callbackQuery,
@@ -3816,7 +3700,7 @@ export async function handleTelegramWebhook(request, env, context = null) {
                 const result = await requestWriteTool(ctx, 'legacy_callback', {
                     data,
                     messageId: callbackQuery.message.message_id,
-                    label: data,
+                    label: await describeLegacyCallback(ctx, data),
                 });
                 await answerCallbackQuery(callbackQuery.id, '', env);
                 await sendOpsResult(chatId, result, env, requestCache);
@@ -3830,17 +3714,36 @@ export async function handleTelegramWebhook(request, env, context = null) {
             const message = update.message;
             const userId = message.from?.id;
             const chatId = message.chat?.id;
-            const text = message.text;
+            // caption（文件/图片说明）里的指令与链接同样处理
+            const text = message.text || message.caption || '';
 
-            // 非管理员白名单：一律忽略不回，webhook 仍 200 防重试风暴
+            // 非管理员白名单：一律忽略不回，webhook 仍 200 防重试风暴（只记审计，不记正文）
             if (!isAdminOperator({ chatId, userId }, opsConfig)) {
+                const adapter = await getCachedStorageAdapter(env, requestCache);
+                await recordOpsAudit(
+                    { adapter, chatId, userId, env, settings },
+                    'webhook:message',
+                    'denied',
+                    {}
+                ).catch(() => {});
                 return createJsonResponse({ ok: true });
             }
+            adminChatId = chatId;
 
             const ctx = await buildOpsCtx(env, requestCache, chatId, userId, request, context);
 
+            // 图片消息不能当文本文件解析
+            if (!text && message.photo && !message.document) {
+                await sendTelegramMessage(
+                    chatId,
+                    '🖼️ 图片里没法导入节点。请直接发送订阅/节点链接，或发送 .txt/.json/.yaml 文件。',
+                    env,
+                    { requestCache }
+                );
+                return createJsonResponse({ ok: true });
+            }
             // 文件/文档消息：导入是写操作，先二次确认，确认后走旧导入链路
-            if (!text && (message.document || message.photo)) {
+            if (!text && message.document) {
                 if (!opsConfig.ops.allowImport) {
                     await sendTelegramMessage(
                         chatId,
@@ -3852,9 +3755,7 @@ export async function handleTelegramWebhook(request, env, context = null) {
                     );
                     return createJsonResponse({ ok: true });
                 }
-                const fileMessage = message.document
-                    ? { document: message.document }
-                    : { photo: message.photo };
+                const fileMessage = { document: message.document };
                 const result = await requestWriteTool(ctx, 'legacy_input', {
                     hasFile: true,
                     fileMessage,
@@ -3950,9 +3851,20 @@ export async function handleTelegramWebhook(request, env, context = null) {
         return createJsonResponse({ ok: true });
     } catch (error) {
         console.error('[Telegram Push] Webhook handler error:', error);
-        return createJsonResponse(
-            { error: error.status === 413 ? error.message : 'Internal server error' },
-            error.status || 500
-        );
+        if (error.status === 413) {
+            return createJsonResponse({ error: error.message }, 413);
+        }
+        // 已确认是管理员的消息处理失败：明确回告原因并返回 200，
+        // 避免 Telegram 重试导致写操作重复执行、用户却一无所知
+        if (adminChatId) {
+            await sendTelegramMessage(
+                adminChatId,
+                `❌ 处理失败：${escapeHtml(String(error?.message || '未知错误').slice(0, 160))}\n发送 /menu 重试，或查看 /logs。`,
+                env,
+                { requestCache: webhookCache }
+            ).catch(() => {});
+            return createJsonResponse({ ok: true });
+        }
+        return createJsonResponse({ error: 'Internal server error' }, error.status || 500);
     }
 }

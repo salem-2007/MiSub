@@ -15,19 +15,46 @@ function ensureArray(value) {
     return Array.isArray(value) ? value : [];
 }
 
+function hasRuleText(value) {
+    if (Array.isArray(value)) return value.some((line) => String(line || '').trim());
+    return typeof value === 'string' && value.trim() !== '';
+}
+
 /**
  * 应用过滤规则（exclude / include，支持 --- 分隔与 keep: 前缀）
+ *
+ * 字段语义（此前 include 字段被静默忽略，URL ?include= 与订阅组 include 都不生效）：
+ * - sub.exclude：历史字段，普通行=排除，keep: 行 / --- 之后=仅包含；
+ * - sub.include / sub.filterInclude：普通行=仅包含（等价 keep:），keep: 同义；
+ * - sub.filterExclude：同 exclude 语义。
  */
 export function applyFilterRules(validNodes, sub) {
-    const ruleText = sub?.exclude;
-    if (!ruleText || ruleText.trim() === '') return validNodes;
-
-    // 规则文本解析复用 node-cleaner 的实现（分隔符 / keep: 语义一致），避免三份重复逻辑
-    const { includeRules: keepRules, excludeRules } = parseFilterRuleText(ruleText);
-
+    if (!Array.isArray(validNodes) || !sub) return validNodes;
     let result = validNodes;
-    if (keepRules.hasRules) result = filterNodes(result, keepRules, 'include');
-    if (excludeRules.hasRules) result = filterNodes(result, excludeRules, 'exclude');
+
+    const applyRuleText = (ruleText, plainLinesAreInclude) => {
+        if (!hasRuleText(ruleText)) return;
+        // include 字段的普通行转成 keep: 行，复用同一套解析（分隔符 / proto: 语义一致）
+        const normalized = plainLinesAreInclude
+            ? (Array.isArray(ruleText) ? ruleText : String(ruleText).split('\n'))
+                  .map((line) => String(line || '').trim())
+                  .filter(Boolean)
+                  .map((line) =>
+                      line === '---' || line.toLowerCase().startsWith('keep:')
+                          ? line
+                          : `keep:${line}`
+                  )
+                  .join('\n')
+            : ruleText;
+        const { includeRules: keepRules, excludeRules } = parseFilterRuleText(normalized);
+        if (keepRules.hasRules) result = filterNodes(result, keepRules, 'include');
+        if (excludeRules.hasRules) result = filterNodes(result, excludeRules, 'exclude');
+    };
+
+    applyRuleText(sub.include, true);
+    applyRuleText(sub.filterInclude, true);
+    applyRuleText(sub.exclude, false);
+    applyRuleText(sub.filterExclude, false);
     return result;
 }
 
@@ -64,13 +91,22 @@ function filterNodes(nodes, rules, mode = 'exclude') {
     if (!rules || !rules.hasRules) return nodes;
     const isInclude = mode === 'include';
 
+    const PROTOCOL_ALIASES = { socks: 'socks5', hy2: 'hysteria2', shadowsocks: 'ss' };
+    const normalizeProtocol = (value) => {
+        const protocol = String(value || '')
+            .trim()
+            .toLowerCase();
+        return PROTOCOL_ALIASES[protocol] || protocol;
+    };
+    const allowedProtocols = new Set([...rules.protocols].map(normalizeProtocol));
+
     return nodes.filter((nodeLink) => {
         const nodeInfo = parseNodeInfo(nodeLink);
-        const protocol = nodeInfo.protocol || '';
+        const protocol = normalizeProtocol(nodeInfo.protocol);
         const nodeName = nodeInfo.name || '';
         const regionZh = nodeInfo.region || '';
 
-        const protocolHit = protocol && rules.protocols.has(protocol);
+        const protocolHit = protocol && allowedProtocols.has(protocol);
         let nameHit = false;
         if (rules.nameRegex) {
             nameHit = rules.nameRegex.test(nodeName) || rules.nameRegex.test(regionZh);

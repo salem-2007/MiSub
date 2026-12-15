@@ -747,17 +747,32 @@ class D1StorageAdapter {
         }
     }
 
+    /**
+     * 全量替换集合。旧实现只 upsert 不删除：TG/网页删掉的订阅源、节点、
+     * 订阅组下次读取又从旧行「复活」，且 legacy main 数组行会带回旧数据。
+     * 这里 upsert 当前项后，删除不在列表中的行与 main 行。
+     */
+    async _replaceAllRows(table, items, putOne) {
+        const keepIds = new Set(items.map((item) => String(item?.id || '')).filter(Boolean));
+        await Promise.all(items.map((item) => putOne(item)));
+        const existing = await this.db.prepare(`SELECT id FROM ${table}`).all();
+        const staleIds = (existing?.results || [])
+            .map((row) => String(row.id))
+            .filter((id) => !keepIds.has(id));
+        for (const id of staleIds) {
+            await this.db.prepare(`DELETE FROM ${table} WHERE id = ?`).bind(id).run();
+        }
+        return true;
+    }
+
     async putAllSubscriptions(items) {
         if (!Array.isArray(items)) return false;
-        // 使用并行 Promise 提高效率
-        await Promise.all(items.map((item) => this.putSubscription(item)));
-        return true;
+        return this._replaceAllRows('subscriptions', items, (item) => this.putSubscription(item));
     }
 
     async putAllProfiles(items) {
         if (!Array.isArray(items)) return false;
-        await Promise.all(items.map((item) => this.putProfile(item)));
-        return true;
+        return this._replaceAllRows('profiles', items, (item) => this.putProfile(item));
     }
 
     /**
@@ -777,7 +792,11 @@ class D1StorageAdapter {
             if (String(key).startsWith('tmp_external_nodes:')) {
                 return { table: 'settings', queryField: 'key', queryValue: key };
             }
-            if (String(key).startsWith('misub_guestbook_v1')) {
+            if (
+                String(key).startsWith('misub_guestbook_v1') ||
+                String(key).startsWith('tg_ops_pending:') ||
+                String(key).startsWith('tg_ops_audit')
+            ) {
                 return { table: 'settings', queryField: 'key', queryValue: key };
             }
             if (String(key).startsWith('node_cache_')) {

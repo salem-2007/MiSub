@@ -3,8 +3,18 @@ import { clashFix } from '../../../utils/format-utils.js';
 import { normalizeUnifiedTemplateModel } from '../template-model.js';
 import { DNS_PROXY_GROUP, resolveSafeDnsConfig } from '../safe-dns.js';
 import { applyMihomoChainProxy } from '../mihomo-chain-proxy.js';
-import { GEOX_URLS, pinRemoteRuleUrl } from '../builtin-rules-provider.js';
+import {
+    GEOX_URLS,
+    pinRemoteRuleUrl,
+    getRemoteProviderDefinitions,
+    REMOTE_SOURCES,
+} from '../builtin-rules-provider.js';
 import { DEFAULT_SNIFFER_CONFIG } from '../sniffing-config.js';
+import {
+    applyClashEnhanceToConfig,
+    normalizeClashEnhance,
+    dnsPresetOverride,
+} from '../clash-enhance.js';
 
 function mapGroupType(type) {
     const normalized = String(type || '')
@@ -243,10 +253,18 @@ export function renderClashFromTemplateModel(model, options = {}) {
         'geox-url': { ...GEOX_URLS },
         // 域名嗅探：还原硬编码 IP 直连流量的真实域名，命中模板中的域名分流规则
         sniffer: { ...DEFAULT_SNIFFER_CONFIG },
-        dns: resolveSafeDnsConfig(normalizedModel.settings?.customDnsOverride, {
-            mode: normalizedModel.settings?.dnsMode,
-            proxyGroup: DNS_PROXY_GROUP,
-        }),
+        dns: resolveSafeDnsConfig(
+            normalizedModel.settings?.customDnsOverride &&
+                String(normalizedModel.settings.customDnsOverride).trim()
+                ? normalizedModel.settings.customDnsOverride
+                : dnsPresetOverride(
+                      normalizeClashEnhance(normalizedModel.settings?.clashEnhance).dnsPreset
+                  ) || normalizedModel.settings?.customDnsOverride,
+            {
+                mode: normalizedModel.settings?.dnsMode,
+                proxyGroup: DNS_PROXY_GROUP,
+            }
+        ),
         proxies: normalizedModel.proxies,
         'proxy-groups': normalizedModel.groups
             .filter(
@@ -283,6 +301,24 @@ export function renderClashFromTemplateModel(model, options = {}) {
             'subscription-url': normalizedModel.settings.managedConfigUrl || '',
         },
     };
+
+    // Clash 增强层在模板模式下同样生效（分流组开关/链式组/自定义规则/监听端口）
+    applyClashEnhanceToConfig(config, normalizedModel.settings?.clashEnhance, {
+        mihomo: Boolean(normalizedModel.meta?.isMeta),
+        validProviders: new Set(Object.keys(REMOTE_SOURCES)),
+        ensureProviders: (ruleLines) =>
+            getRemoteProviderDefinitions(
+                'clash',
+                ruleLines
+                    .map((line) => String(line).split(',').map((p) => p.trim()))
+                    .filter((parts) => parts[0] === 'RULE-SET' && REMOTE_SOURCES[parts[1]])
+                    .map((parts) => ({ type: 'rule-provider', provider: parts[1] })),
+                { isChinaClient }
+            ),
+    });
+    if (config['rule-providers'] && Object.keys(config['rule-providers']).length === 0) {
+        delete config['rule-providers'];
+    }
 
     let yamlStr = yaml.dump(config, {
         indent: 2,

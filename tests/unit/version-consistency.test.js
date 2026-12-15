@@ -39,6 +39,12 @@ describe('version consistency', () => {
         expect(readme).toContain('badge/version-v' + pkg.version + '-neutral.svg');
         expect(readme).toContain('Current version: `v' + pkg.version + '`');
         expect(readmeZh).toContain('badge/version-v' + pkg.version + '-neutral.svg');
-        expect(readmeZh).toContain('### v' + pkg.version + ' (');
+        // 更新日志标题为「### vX.Y.Z」整行（可带日期等后缀，但不强制括号）
+        const changelogHeading = new RegExp(
+            '^### v' + pkg.version.replace(/\./g, '\\.') + '(\\s.*)?$',
+            'm'
+        );
+        expect(readme).toMatch(changelogHeading);
+        expect(readmeZh).toMatch(changelogHeading);
     });
 });

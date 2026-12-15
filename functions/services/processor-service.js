@@ -21,6 +21,15 @@ import yaml from 'js-yaml';
 import { urlsToClashProxies } from '../utils/url-to-clash.js';
 import { resolveSafeDnsConfig } from '../modules/subscription/safe-dns.js';
 import { applyMihomoChainProxyToClashConfig } from '../modules/subscription/mihomo-chain-proxy.js';
+import {
+    applyClashEnhanceToConfig,
+    normalizeClashEnhance,
+    dnsPresetOverride,
+} from '../modules/subscription/clash-enhance.js';
+import {
+    getRemoteProviderDefinitions,
+    REMOTE_SOURCES,
+} from '../modules/subscription/builtin-rules-provider.js';
 
 function getTemplateExtension(templateUrl) {
     const raw = typeof templateUrl === 'string' ? templateUrl.trim() : '';
@@ -133,19 +142,41 @@ export function renderClashYamlProfileTemplate(templateText, nodeList, options =
         });
     }
 
+    // DNS 覆写 / Clash 增强在 YAML 模板模式下同样生效（此前被静默忽略）：
+    // customDnsOverride > DNS 预设 > 模板自带 dns，仍走安全解析。
+    const dnsInput =
+        options.customDnsOverride && String(options.customDnsOverride).trim()
+            ? options.customDnsOverride
+            : dnsPresetOverride(normalizeClashEnhance(options.clashEnhance).dnsPreset) ||
+              config.dns;
+    const finalConfig = {
+        ...config,
+        'allow-lan': false,
+        'bind-address': '127.0.0.1',
+        ipv6: false,
+        'external-controller': '127.0.0.1:9090',
+        dns: resolveSafeDnsConfig(dnsInput, {
+            mode: options.dnsMode,
+            proxyGroup: '🌐 DNS 出口',
+        }),
+        proxies: config.proxies,
+    };
+    applyClashEnhanceToConfig(finalConfig, options.clashEnhance, {
+        mihomo: Boolean(options.isMeta),
+        validProviders: new Set(Object.keys(REMOTE_SOURCES)),
+        ensureProviders: (ruleLines) =>
+            getRemoteProviderDefinitions(
+                'clash',
+                ruleLines
+                    .map((line) => String(line).split(',').map((p) => p.trim()))
+                    .filter((parts) => parts[0] === 'RULE-SET' && REMOTE_SOURCES[parts[1]])
+                    .map((parts) => ({ type: 'rule-provider', provider: parts[1] })),
+                { isChinaClient: options.isChinaClient }
+            ),
+    });
+
     return yaml.dump(
-        {
-            ...config,
-            'allow-lan': false,
-            'bind-address': '127.0.0.1',
-            ipv6: false,
-            'external-controller': '127.0.0.1:9090',
-            dns: resolveSafeDnsConfig(config.dns, {
-                mode: options.dnsMode,
-                proxyGroup: '🌐 DNS 出口',
-            }),
-            proxies: config.proxies,
-        },
+        finalConfig,
         {
             indent: 2,
             lineWidth: -1,
@@ -267,6 +298,7 @@ export class ProcessorService {
                     enableUdp: builtinOptions.enableUdp,
                     isMeta: builtinOptions.isMeta,
                     customDnsOverride: builtinOptions.customDnsOverride || '',
+                    clashEnhance: builtinOptions.clashEnhance || null,
                     dnsMode: builtinOptions.dnsMode || 'clean',
                     isChinaClient: builtinOptions.isChinaClient,
                 };

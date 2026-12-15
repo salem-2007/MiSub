@@ -39,7 +39,7 @@ export const DEFAULT_SETTINGS = {
     aiOps: { enabled: false, baseUrl: '', apiKey: '', model: '', headers: {} },
     // TG 机器人运维：管理员 Chat ID 白名单与运维开关（并入通知页 TG 区块）
     telegramAdminChatIds: [],
-    telegramOps: { enabled: true, allowCommands: true, allowImport: true, notifyOnChange: false },
+    telegramOps: { enabled: true, allowCommands: true, allowImport: true, notifyOnChange: false, spoilerSensitive: true },
     storageType: 'kv',
     // D1 节点持久化：开启后订阅组只从 D1 快照读节点，不再实时拉取机场。
     // 只有 storageType === 'd1' 且绑定了 MISUB_DB 时才允许开启。
@@ -53,6 +53,7 @@ export const DEFAULT_SETTINGS = {
         prependGroupName: false,
     },
     manualNodeGroupOrder: [], // 用户自定义的分组顺序
+    defaultOperators: [], // 全局默认操作符链（规则页编辑，订阅组可继承/覆盖）
     // 首页「待处理事项」里被用户主动忽略的条目 id。
     // 存在设置里是为了跨设备同步（原先只存 localStorage，换设备就丢）。
     // 条目的 id 都是固定字符串（见 src/utils/dashboard-health.js），跨设备可比对。
