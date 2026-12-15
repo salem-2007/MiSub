@@ -36,7 +36,8 @@ describe('设置页信息架构一致性', () => {
 
     it('设置只有一个页面入口，恢复出厂接线完整', async () => {
         const view = await readSource('src/views/SettingsView.vue');
-        expect(view).toContain(':handle-reset="handleReset"');
+        // 恢复出厂只保留一处（系统与数据危险区），不再与 SystemSettings 重复
+        expect(view.match(/@click="handleReset"/g)).toHaveLength(1);
         expect(view).toContain('@click="handleReset"');
 
         // 路由与外壳不再引用旧设置弹窗（SettingsModal/SettingsPanel 已退役为死代码）

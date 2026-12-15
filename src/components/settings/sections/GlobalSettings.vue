@@ -1,6 +1,6 @@
 <script setup>
     import { watch } from 'vue';
-    import OperatorChain from '../../features/Operators/OperatorChain.vue';
+    import { RouterLink } from 'vue-router';
     import Input from '../../ui/Input.vue';
     import SectionHeader from '../SectionHeader.vue';
     import { useI18n } from '../../../i18n/index.js';
@@ -57,37 +57,6 @@
 
 <template>
     <div class="space-y-6">
-        <!-- Announcement & Info Section -->
-        <div
-            class="rounded-xl border border-indigo-100 bg-indigo-50/50 p-5 shadow-sm dark:border-indigo-500/10 dark:bg-indigo-900/10"
-        >
-            <SectionHeader
-                :title="t('settings.globalInfoTitle')"
-                :description="t('settings.globalInfoDesc')"
-                tone="indigo"
-            >
-                <template #icon>
-                    <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        class="h-5 w-5"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                        />
-                    </svg>
-                </template>
-            </SectionHeader>
-            <p class="text-sm text-gray-500 dark:text-gray-400 leading-relaxed">
-                {{ t('settings.globalInfoBody') }}
-            </p>
-        </div>
-
         <!-- Node Prefix Settings -->
         <div
             class="rounded-xl border border-gray-100 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
@@ -338,10 +307,9 @@
                 >
             </div>
 
-            <OperatorChain
-                v-model="settings.defaultOperators"
-                :legacy-data="settings.defaultNodeTransform"
-            />
+            <RouterLink to="/rules" class="text-sm font-medium underline underline-offset-4">
+                {{ t('shell.settingsDataLinkAction') }} · {{ t('settings.globalDefaultOperatorsTitle') }}
+            </RouterLink>
         </div>
     </div>
 </template>

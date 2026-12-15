@@ -48,13 +48,14 @@ export const NAV_GROUPS = [
     },
 ];
 
+// 高频在前：基础 / 公开页 / 转换与输出 / 安全 / 通知（含定时任务）/ AI / 系统与数据。
+// 旧 /settings/cron 深链接在 SettingsView 映射到 notify，不再单独占一个分区。
 export const SETTINGS_SECTIONS = [
     { id: 'basic', labelKey: 'shell.settingsSections.basic', icon: 'settings' },
-    { id: 'security', labelKey: 'shell.settingsSections.security', icon: 'shield' },
-    { id: 'transform', labelKey: 'shell.settingsSections.transform', icon: 'sliders' },
-    { id: 'notify', labelKey: 'shell.settingsSections.notify', icon: 'bell' },
-    { id: 'cron', labelKey: 'shell.settingsSections.cron', icon: 'clock' },
     { id: 'public', labelKey: 'shell.settingsSections.public', icon: 'globe' },
+    { id: 'transform', labelKey: 'shell.settingsSections.transform', icon: 'sliders' },
+    { id: 'security', labelKey: 'shell.settingsSections.security', icon: 'shield' },
+    { id: 'notify', labelKey: 'shell.settingsSections.notify', icon: 'bell' },
     { id: 'ai', labelKey: 'shell.settingsSections.ai', icon: 'command' },
     { id: 'advanced', labelKey: 'shell.settingsSections.advanced', icon: 'database' },
 ];

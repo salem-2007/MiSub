@@ -46,10 +46,10 @@ describe('BasicSettings validation feedback', () => {
         await wrapper.vm.$nextTick();
 
         expect(wrapper.props().settings.mytoken).toBe('settings');
-        expect(wrapper.text()).toContain('系统保留路径不可用作自定义订阅 Token');
+        // Token 已去重到安全分区，基础分区只保留提示与登录路径校验
+        expect(wrapper.text()).not.toContain('系统保留路径不可用作自定义订阅 Token');
+        expect(wrapper.text()).toContain('订阅 Token 已统一到「安全」分区管理');
         expect(wrapper.text()).toContain('"/login" 是系统保留路径，不可用作自定义管理后台路径');
-        expect(wrapper.text()).toContain('订阅 Token 与管理密码相互独立');
-        expect(wrapper.text()).toContain('旧链接将立即失效');
         expect(wrapper.props().settings.customLoginPath).toBe('login');
     });
 
@@ -80,6 +80,7 @@ describe('BasicSettings validation feedback', () => {
 
         await wrapper.vm.$nextTick();
 
-        expect(wrapper.text()).toContain('Token 不能包含斜杠、问号、井号或空白字符');
+        // 非法字符校验随 Token 移到安全分区（token-validation util 单测覆盖）
+        expect(wrapper.text()).not.toContain('Token 不能包含斜杠');
     });
 });

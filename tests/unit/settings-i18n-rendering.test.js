@@ -92,9 +92,9 @@ describe('settings page English translations', () => {
             ...englishMountOptions(),
         });
 
-        expect(wrapper.text()).toContain('Default display language');
+        expect(wrapper.text()).toContain('Public page default language (new visitors)');
         expect(wrapper.text()).toContain('Web Access Control');
-        expect(wrapper.text()).toContain('Allow public access without login');
+        expect(wrapper.text()).not.toContain('Allow public access without login'); // 已移到公开页分区
         expect(wrapper.text()).toContain('Disguise strategy');
         expect(wrapper.text()).toContain('Target URL');
         expect(wrapper.text()).toContain('English');
@@ -187,16 +187,13 @@ describe('settings page English translations', () => {
         expectNoChineseOrKeys(rules.text());
     });
 
-    it('renders SystemSettings storage backup external api and admin security copy in English', () => {
+    it('renders SystemSettings storage and external api copy in English', () => {
         const wrapper = mount(SystemSettings, {
             props: {
                 settings: {
                     storageType: 'd1',
                     externalApi: { enabled: true, tokens: [{ name: 'default', token: 'secret' }] },
                 },
-                exportBackup: vi.fn(),
-                importBackup: vi.fn(),
-                handleReset: vi.fn(),
             },
             ...englishMountOptions(),
         });
@@ -206,10 +203,10 @@ describe('settings page English translations', () => {
         expect(wrapper.text()).toContain('External management API');
         expect(wrapper.text()).toContain('Bearer token');
         expect(wrapper.text()).toContain('Generate random token');
-        expect(wrapper.text()).toContain('Backup and restore');
-        expect(wrapper.text()).toContain('Export backup');
-        expect(wrapper.text()).toContain('Administrator security settings');
-        expect(wrapper.text()).toContain('Change admin password');
+        // 备份统一到数据页、改密统一到安全分区，系统分区不再重复渲染
+        expect(wrapper.text()).not.toContain('Export backup');
+        expect(wrapper.text()).not.toContain('Administrator security settings');
+        expect(wrapper.text()).not.toContain('Change admin password');
         expectNoChineseOrKeys(wrapper.text());
     });
 });

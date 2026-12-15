@@ -21,6 +21,7 @@
     import { watch, computed } from 'vue';
     import { useToastStore } from '../../../stores/toast';
     import { useI18n } from '../../../i18n/index.js';
+    import { RESERVED_PATHS, getPathSegment } from '../../../utils/token-validation.js';
 
     const { showToast } = useToastStore();
     const { t } = useI18n();
@@ -47,45 +48,6 @@
         if (!value) props.settings.autoUpdateInterval = 0;
     };
 
-    // 系统保留路径列表，这些路径会与前端路由或后端 API 冲突
-    const RESERVED_PATHS = [
-        'settings',
-        'login',
-        'groups',
-        'nodes',
-        'subscriptions',
-        'dashboard',
-        'api',
-        'explore',
-        'sub',
-        'cron',
-        'assets',
-        '@vite',
-        'public',
-        'profile',
-        'offline',
-        'logout',
-        'auth_debug',
-        'auth_check',
-        'data',
-        'kv_test',
-        'clients',
-        'system',
-        'github',
-        'telegram',
-        'test_notification',
-        'misubs',
-        'node_count',
-        'fetch_external_url',
-        'batch_update_nodes',
-        'subscription_nodes',
-        'debug_subscription',
-        'preview',
-    ];
-
-    const getPathSegment = (value) => value.replace(/^\/+/, '').split('/')[0].toLowerCase();
-    const hasInvalidTokenChars = (value) => /[\s\/?#]/.test(value);
-
     const customLoginPathError = computed(() => {
         const value = props.settings.customLoginPath;
         if (!value) return '';
@@ -102,31 +64,7 @@
         return '';
     });
 
-    const myTokenError = computed(() => {
-        const value = props.settings.mytoken;
-        if (!value) return '';
 
-        if (hasInvalidTokenChars(value)) {
-            return t('settings.reservedTokenChars');
-        }
-
-        const pathSegment = getPathSegment(value);
-        return RESERVED_PATHS.includes(pathSegment)
-            ? t('settings.reservedPathSubscriptionToken')
-            : '';
-    });
-
-    const profileTokenError = computed(() => {
-        const value = props.settings.profileToken;
-        if (!value) return '';
-
-        if (hasInvalidTokenChars(value)) {
-            return t('settings.reservedTokenChars');
-        }
-
-        const pathSegment = getPathSegment(value);
-        return RESERVED_PATHS.includes(pathSegment) ? t('settings.reservedPathProfileToken') : '';
-    });
 
     // 监听自定义登录路径，保留输入并通过提示引导修正
     watch(
@@ -145,35 +83,6 @@
         }
     );
 
-    watch(
-        () => props.settings.mytoken,
-        (val) => {
-            if (!val) return;
-            if (hasInvalidTokenChars(val)) {
-                showToast(t('settings.reservedTokenChars'), 'error');
-                return;
-            }
-            const pathSegment = getPathSegment(val);
-            if (RESERVED_PATHS.includes(pathSegment)) {
-                showToast(t('settings.reservedPathSubscriptionToken'), 'error');
-            }
-        }
-    );
-
-    watch(
-        () => props.settings.profileToken,
-        (val) => {
-            if (!val) return;
-            if (hasInvalidTokenChars(val)) {
-                showToast(t('settings.reservedTokenChars'), 'error');
-                return;
-            }
-            const pathSegment = getPathSegment(val);
-            if (RESERVED_PATHS.includes(pathSegment)) {
-                showToast(t('settings.reservedPathProfileToken'), 'error');
-            }
-        }
-    );
 </script>
 
 <template>
@@ -279,36 +188,9 @@
                         class="misub-radius-lg"
                     />
                 </div>
-                <div>
-                    <Input
-                        id="setting-mytoken"
-                        :label="t('settings.customToken')"
-                        v-model="settings.mytoken"
-                        :error="myTokenError"
-                        class="misub-radius-lg transition-shadow duration-300"
-                        :class="{
-                            'ring-2 ring-primary-500/60 ring-offset-2 rounded-lg':
-                                highlightedFocusId === 'setting-mytoken',
-                        }"
-                    />
-                    <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-                        {{ t('settings.subscriptionTokenRotationHint') }}
-                    </p>
-                </div>
-                <div>
-                    <Input
-                        id="setting-profileToken"
-                        :label="t('settings.profileToken')"
-                        v-model="settings.profileToken"
-                        :placeholder="t('settings.profileTokenPlaceholder')"
-                        :error="profileTokenError"
-                        class="misub-radius-lg transition-shadow duration-300"
-                        :class="{
-                            'ring-2 ring-primary-500/60 ring-offset-2 rounded-lg':
-                                highlightedFocusId === 'setting-profileToken',
-                        }"
-                    />
-                </div>
+                <p class="text-xs text-gray-500 dark:text-gray-400 self-center">
+                    {{ t('shell.settingsMovedToSecurity') }}
+                </p>
             </div>
         </div>
 
@@ -578,21 +460,6 @@
             <div
                 class="bg-white/70 dark:bg-gray-900/50 border border-gray-200/70 dark:border-white/10 misub-radius-lg divide-y divide-gray-200/60 dark:divide-white/10 overflow-hidden"
             >
-                <!-- 公开页访问 -->
-                <div
-                    class="p-4 flex items-center justify-between hover:bg-gray-50/80 dark:hover:bg-white/5 transition-colors"
-                >
-                    <div>
-                        <p class="text-sm font-medium text-gray-900 dark:text-gray-200">
-                            {{ t('settings.publicPageAccessTitle') }}
-                        </p>
-                        <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                            {{ t('settings.publicPageAccessDesc') }}
-                        </p>
-                    </div>
-                    <Switch v-model="settings.enablePublicPage" />
-                </div>
-
                 <!-- 伪装页面 -->
                 <div class="p-4 space-y-4">
                     <div class="flex items-center justify-between">

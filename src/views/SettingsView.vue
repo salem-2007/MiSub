@@ -9,7 +9,6 @@
     import CustomPageSettings from '../components/settings/sections/CustomPageSettings.vue';
     import GlobalSettings from '../components/settings/sections/GlobalSettings.vue';
     import ClientSettings from '../components/settings/sections/ClientSettings.vue';
-    import WebdavBackupSettings from '../components/settings/sections/WebdavBackupSettings.vue';
     import SystemSettings from '../components/settings/sections/SystemSettings.vue';
     import TransformCard from '../components/settings/sections/ServiceSettings/TransformCard.vue';
     import DnsOverrideCard from '../components/settings/sections/ServiceSettings/DnsOverrideCard.vue';
@@ -23,6 +22,8 @@
     import { SETTINGS_SECTIONS } from '../router/navigation.js';
     import { useI18n } from '../i18n/index.js';
     import { resolveSettingsFocusAnchor } from '../utils/dashboard-deeplink.js';
+    import { searchSettings } from '../utils/settings-search.js';
+    import { useRouter } from 'vue-router';
 
     /**
      * 设置子路由 /settings/:section（basic/security/transform/notify/cron/public/ai/advanced）。
@@ -32,6 +33,10 @@
      */
     const { t } = useI18n();
     const route = useRoute();
+    const router = useRouter();
+    const settingsQuery = ref('');
+    const settingsResults = computed(() => searchSettings(settingsQuery.value, t));
+    function goSettingsResult(item) { settingsQuery.value=''; router.push(`/settings/${item.section}`); }
     const themeStore = useThemeStore();
 
     const {
@@ -47,13 +52,13 @@
         handleSave,
         handleMigrationSuccess,
         handleReset,
-        exportBackup,
-        importBackup,
     } = useSettingsLogic();
 
-    const section = computed(() =>
-        SETTINGS_SECTIONS.some((s) => s.id === route.params?.section) ? route.params.section : 'basic'
-    );
+    const section = computed(() => {
+        const raw = route.params?.section;
+        if (raw === 'cron') return 'notify'; // 旧深链接兼容
+        return SETTINGS_SECTIONS.some((s) => s.id === raw) ? raw : 'basic';
+    });
     const highlightedFocusId = ref('');
     const snapshot = ref('');
     const settingsDirty = computed(
@@ -132,6 +137,16 @@
         <header class="settings-head">
             <h1>{{ t('settings.title') }}</h1>
             <p>{{ t('shell.settingsSubtitle') }}</p>
+            <div class="settings-search">
+                <input v-model="settingsQuery" type="search" class="field-input" :placeholder="t('shell.settingsSearchPlaceholder')" :aria-label="t('shell.settingsSearchPlaceholder')" />
+                <div v-if="settingsQuery" class="glass-regular settings-search-results" role="listbox">
+                    <button v-for="item in settingsResults" :key="item.labelKey" type="button" class="settings-search-item" @click="goSettingsResult(item)">
+                        <span>{{ t(item.labelKey) }}</span>
+                        <small>{{ t(`shell.settingsSections.${item.section}`) }}</small>
+                    </button>
+                    <p v-if="!settingsResults.length" class="field-hint">{{ t('shell.settingsSearchEmpty') }}</p>
+                </div>
+            </div>
         </header>
 
         <div class="settings-layout">
@@ -202,32 +217,51 @@
                     <SecuritySettings v-else-if="section === 'security'" :settings="settings" />
 
                     <div v-else-if="section === 'transform'" class="settings-stack">
+                        <GlobalSettings :settings="settings" />
                         <TransformCard :settings="settings" />
                         <DnsOverrideCard :settings="settings" />
                         <ClashEnhanceCard :settings="settings" />
-                        <ClientSettings />
                     </div>
 
-                    <TelegramCard v-else-if="section === 'notify'" :settings="settings" />
-                    <CronCard v-else-if="section === 'cron'" :settings="settings" />
+                    <div v-else-if="section === 'notify'" class="settings-stack">
+                        <TelegramCard :settings="settings" />
+                        <section class="surface-card core-panel">
+                            <h2>{{ t('shell.notifyThresholdTitle') }}</h2>
+                            <p class="core-sub">{{ t('shell.notifyThresholdDesc') }}</p>
+                            <div class="settings-thresholds">
+                                <label class="field-label">{{ t('shell.notifyThresholdDays') }}
+                                    <input v-model.number="settings.NotifyThresholdDays" type="number" min="0" max="90" class="field-input" />
+                                </label>
+                                <label class="field-label">{{ t('shell.notifyThresholdPercent') }}
+                                    <input v-model.number="settings.NotifyThresholdPercent" type="number" min="1" max="100" class="field-input" />
+                                </label>
+                            </div>
+                        </section>
+                        <CronCard :settings="settings" />
+                    </div>
 
                     <AiSettings v-else-if="section === 'ai'" :settings="settings" />
 
                     <div v-else-if="section === 'public'" class="settings-stack">
+                        <section class="surface-card core-panel">
+                            <label class="check-row">
+                                <input v-model="settings.enablePublicPage" type="checkbox" />
+                                {{ t('settings.publicPageAccessTitle') }}
+                            </label>
+                            <p class="field-hint">{{ t('settings.publicPageAccessDesc') }}</p>
+                        </section>
                         <HomeSettings :settings="settings" />
                         <CustomPageSettings :settings="settings" />
+                        <ClientSettings />
                     </div>
 
                     <div v-else class="settings-stack">
-                        <GlobalSettings :settings="settings" />
-                        <WebdavBackupSettings :settings="settings" />
-                        <SystemSettings
-                            :settings="settings"
-                            :export-backup="exportBackup"
-                            :import-backup="importBackup"
-                            :handle-reset="handleReset"
-                            @migrate="showMigrationModal = true"
-                        />
+                        <SystemSettings :settings="settings" @migrate="showMigrationModal = true" />
+                        <section class="surface-card core-panel">
+                            <h2>{{ t('shell.settingsDataLinkTitle') }}</h2>
+                            <p class="core-sub">{{ t('shell.settingsDataLinkDesc') }}</p>
+                            <RouterLink to="/data"><GlassButton>{{ t('shell.settingsDataLinkAction') }}</GlassButton></RouterLink>
+                        </section>
                         <section class="surface-card core-panel settings-danger">
                             <h2><GlassIcon name="alert" :size="18" /> {{ t('shell.core.dangerTitle') }}</h2>
                             <p class="core-sub">{{ t('shell.core.dangerHint') }}</p>
@@ -415,6 +449,12 @@
     .settings-bg-swatch[data-preset='plain'] {
         background: var(--surface-2);
     }
+    .settings-search { position: relative; max-width: 520px; margin-top: var(--gap-grid); }
+    .settings-search-results { position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 6px); padding: 6px; border-radius: var(--inner-radius); display: flex; flex-direction: column; }
+    .settings-search-item { display: flex; justify-content: space-between; gap: 12px; min-height: var(--control-h); align-items: center; padding: 8px 12px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--text-1); cursor: pointer; text-align: left; }
+    .settings-search-item:hover { background: var(--surface-hover); }
+    .settings-search-item small { color: var(--text-3); }
+    .settings-thresholds { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--gap-grid); }
     .settings-danger { border-color: var(--danger); }
     .settings-danger h2 { color: var(--danger); }
     .settings-savebar {

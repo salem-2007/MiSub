@@ -8,6 +8,7 @@
     import { useI18n } from '../../../i18n/index.js';
     import { confirmAction } from '../../../composables/useConfirm.js';
     import { generateHighEntropyToken } from '../../../utils/source-import.js';
+    import { tokenErrorKind } from '../../../utils/token-validation.js';
 
     /**
      * 安全设置（改密首位）：
@@ -118,6 +119,13 @@
         }
     }
 
+    const myTokenError = computed(() => tokenErrorKind(props.settings.mytoken));
+    const profileTokenError = computed(() => tokenErrorKind(props.settings.profileToken));
+    function tokenErrorText(kind, reservedKey) {
+        if (kind === 'chars') return t('settings.reservedTokenChars');
+        if (kind === 'reserved') return t(reservedKey);
+        return '';
+    }
     function generateToken(field) {
         props.settings[field] = generateHighEntropyToken(24);
         showToast(t('shell.core.tokenGenerated'), 'success');
@@ -167,6 +175,8 @@
                         <input id="sec-mytoken" v-model="settings.mytoken" class="field-input security-mono" autocomplete="off" />
                         <GlassButton icon="refresh" @click="generateToken('mytoken')">{{ t('shell.core.generateToken') }}</GlassButton>
                     </div>
+                    <p v-if="myTokenError" class="field-error">{{ tokenErrorText(myTokenError, 'settings.reservedPathSubscriptionToken') }}</p>
+                    <p class="field-hint">{{ t('settings.subscriptionTokenRotationHint') }}</p>
                 </div>
                 <div>
                     <label class="field-label" for="sec-profile-token">
@@ -177,6 +187,7 @@
                         <input id="sec-profile-token" v-model="settings.profileToken" class="field-input security-mono" autocomplete="off" />
                         <GlassButton icon="refresh" @click="generateToken('profileToken')">{{ t('shell.core.generateToken') }}</GlassButton>
                     </div>
+                    <p v-if="profileTokenError" class="field-error">{{ tokenErrorText(profileTokenError, 'settings.reservedPathProfileToken') }}</p>
                 </div>
             </div>
         </section>

@@ -1,5 +1,4 @@
 <script setup>
-    import { ref } from 'vue';
     import { useToastStore } from '../../../stores/toast.js';
     import Input from '../../ui/Input.vue';
     import Switch from '../../ui/Switch.vue';
@@ -11,20 +10,10 @@
             type: Object,
             required: true,
         },
-        exportBackup: Function,
-        importBackup: Function,
-        handleReset: Function,
     });
 
     const { showToast } = useToastStore();
     const { t } = useI18n();
-
-    const passwordForm = ref({
-        currentPassword: '',
-        newPassword: '',
-        confirmPassword: '',
-    });
-    const isUpdatingPassword = ref(false);
 
     const ensureExternalApiDefaults = (settings) => {
         if (!settings.externalApi || typeof settings.externalApi !== 'object') {
@@ -61,46 +50,6 @@
         ensureExternalApiDefaults(settings);
         settings.externalApi.tokens[0].token = buildExternalApiToken();
         showToast(t('systemSettings.externalApiTokenGenerated'), 'success');
-    };
-
-    const handleUpdatePassword = async () => {
-        if (passwordForm.value.newPassword !== passwordForm.value.confirmPassword) {
-            showToast(t('systemSettings.passwordMismatch'), 'error');
-            return;
-        }
-        if (!passwordForm.value.currentPassword) {
-            showToast(t('shell.core.passwordCurrentRequired'), 'error');
-            return;
-        }
-        if (passwordForm.value.newPassword.length < 8) {
-            showToast(t('systemSettings.passwordTooShort'), 'error');
-            return;
-        }
-
-        isUpdatingPassword.value = true;
-        try {
-            const res = await fetch('/api/settings/password', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    currentPassword: passwordForm.value.currentPassword,
-                    newPassword: passwordForm.value.newPassword,
-                }),
-            });
-            const data = await res.json();
-            if (data.success) {
-                showToast(t('systemSettings.passwordUpdated'), 'success');
-                passwordForm.value.currentPassword = '';
-                passwordForm.value.newPassword = '';
-                passwordForm.value.confirmPassword = '';
-            } else {
-                showToast(data.error || t('systemSettings.updateFailed'), 'error');
-            }
-        } catch (e) {
-            showToast(t('systemSettings.requestFailed', { message: e.message }), 'error');
-        } finally {
-            isUpdatingPassword.value = false;
-        }
     };
 
     const SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS subscription_node_snapshots (
@@ -320,205 +269,5 @@ CREATE INDEX IF NOT EXISTS idx_settings_updated_at ON settings(updated_at);`;
             </div>
         </div>
 
-        <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
-        >
-            <div class="mb-5 flex items-start gap-3">
-                <div
-                    class="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
-                >
-                    <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        class="h-5 w-5"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"
-                        />
-                    </svg>
-                </div>
-                <div class="space-y-1">
-                    <h3 class="text-base font-semibold text-gray-900 dark:text-white">
-                        {{ t('systemSettings.backupRestoreTitle') }}
-                    </h3>
-                    <p class="text-sm text-gray-500 dark:text-gray-400">
-                        {{ t('systemSettings.backupRestoreDesc') }}
-                    </p>
-                </div>
-            </div>
-            <div class="flex gap-4">
-                <button
-                    @click="exportBackup"
-                    class="px-4 py-2 text-sm font-medium text-white misub-radius-lg transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed bg-green-600 hover:bg-green-700"
-                >
-                    {{ t('systemSettings.exportBackup') }}
-                </button>
-                <button
-                    @click="importBackup"
-                    class="px-4 py-2 text-sm font-medium text-white misub-radius-lg transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed bg-orange-500 hover:bg-orange-600"
-                >
-                    {{ t('systemSettings.importBackup') }}
-                </button>
-            </div>
-        </div>
-
-        <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
-        >
-            <div class="mb-5 flex items-start gap-3">
-                <div
-                    class="flex h-10 w-10 items-center justify-center rounded-xl bg-red-500/10 text-red-600 dark:text-red-300"
-                >
-                    <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        class="h-5 w-5"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
-                        />
-                    </svg>
-                </div>
-                <div class="space-y-1">
-                    <h3 class="text-base font-semibold text-gray-900 dark:text-white">
-                        {{ t('systemSettings.adminSecurityTitle') }}
-                    </h3>
-                    <p class="text-sm text-gray-500 dark:text-gray-400">
-                        {{ t('systemSettings.adminSecurityDesc') }}
-                    </p>
-                </div>
-            </div>
-
-            <div
-                class="grid grid-cols-1 md:grid-cols-2 gap-6 bg-white/70 dark:bg-gray-900/50 p-6 misub-radius-lg border border-gray-200/70 dark:border-white/10"
-            >
-                <div class="space-y-4">
-                    <div>
-                        <Input
-                            :label="t('shell.core.currentPassword')"
-                            v-model="passwordForm.currentPassword"
-                            type="password"
-                            class="misub-radius-lg"
-                        />
-                    </div>
-                    <div>
-                        <Input
-                            :label="t('systemSettings.newPassword')"
-                            v-model="passwordForm.newPassword"
-                            type="password"
-                            :placeholder="t('systemSettings.newPasswordPlaceholder')"
-                            class="misub-radius-lg"
-                        />
-                    </div>
-                    <div>
-                        <Input
-                            :label="t('systemSettings.confirmPassword')"
-                            v-model="passwordForm.confirmPassword"
-                            type="password"
-                            :placeholder="t('systemSettings.confirmPasswordPlaceholder')"
-                            class="misub-radius-lg"
-                        />
-                    </div>
-                </div>
-                <div class="flex items-end">
-                    <button
-                        @click="handleUpdatePassword"
-                        :disabled="isUpdatingPassword || !passwordForm.newPassword"
-                        class="px-6 py-2.5 misub-radius-lg text-white text-sm font-medium shadow-sm transition-all flex items-center gap-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                        <svg
-                            v-if="isUpdatingPassword"
-                            class="animate-spin h-4 w-4 text-white"
-                            xmlns="http://www.w3.org/2000/svg"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                        >
-                            <circle
-                                class="opacity-25"
-                                cx="12"
-                                cy="12"
-                                r="10"
-                                stroke="currentColor"
-                                stroke-width="4"
-                            ></circle>
-                            <path
-                                class="opacity-75"
-                                fill="currentColor"
-                                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                            ></path>
-                        </svg>
-                        <span>{{
-                            isUpdatingPassword
-                                ? t('systemSettings.updating')
-                                : t('systemSettings.updatePassword')
-                        }}</span>
-                    </button>
-                </div>
-            </div>
-        </div>
-
-        <div
-            class="rounded-xl border border-red-200/60 bg-red-50/30 p-5 shadow-sm dark:border-red-900/30 dark:bg-red-900/10"
-        >
-            <div class="mb-5 flex items-start gap-3">
-                <div
-                    class="flex h-10 w-10 items-center justify-center rounded-xl bg-red-500/10 text-red-600 dark:text-red-400"
-                >
-                    <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        class="h-5 w-5"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
-                        />
-                    </svg>
-                </div>
-                <div class="space-y-1">
-                    <h3 class="text-base font-semibold text-red-900 dark:text-red-300">
-                        {{ t('systemSettings.dangerZoneTitle') }}
-                    </h3>
-                    <p class="text-sm text-red-600/80 dark:text-red-400/80">
-                        {{ t('systemSettings.dangerZoneDesc') }}
-                    </p>
-                </div>
-            </div>
-
-            <div
-                class="grid grid-cols-1 md:grid-cols-2 gap-6 bg-white/50 dark:bg-gray-900/40 p-6 misub-radius-lg border border-red-100 dark:border-red-900/20"
-            >
-                <div class="space-y-2">
-                    <h4 class="text-sm font-medium text-gray-900 dark:text-white">
-                        {{ t('systemSettings.factoryResetTitle') }}
-                    </h4>
-                    <p class="text-xs text-gray-500 dark:text-gray-400">
-                        <span v-html="t('systemSettings.factoryResetDesc')"></span>
-                    </p>
-                </div>
-                <div class="flex items-center sm:justify-end">
-                    <button
-                        @click="handleReset"
-                        class="px-5 py-2.5 misub-radius-lg text-red-600 dark:text-red-400 text-sm font-medium border border-red-200 dark:border-red-900/50 hover:bg-red-600 hover:text-white dark:hover:bg-red-600 dark:hover:text-white transition-all active:scale-95"
-                    >
-                        {{ t('systemSettings.factoryResetTitle') }}
-                    </button>
-                </div>
-            </div>
-        </div>
     </div>
 </template>
