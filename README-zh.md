@@ -1,6 +1,6 @@
-# MiSub（salem-2007 改造版）
+# MiSub
 
-> 基于 [imzyb/MiSub](https://github.com/imzyb/MiSub) 的个人改造版，部署在 Cloudflare Pages 上。中文说明即本文件，土耳其语说明见 [README-tr.md](README-tr.md)。
+> 基于 [imzyb/MiSub](https://github.com/imzyb/MiSub)，部署在 Cloudflare Pages 上。中文说明即本文件，土耳其语说明见 [README-tr.md](README-tr.md)。
 
 <div align="center">
 
@@ -13,7 +13,7 @@
 
 </div>
 
-Current version: `v2.8.0`（基于上游 v2.8.0 的改造版，版本号与上游保持一致）
+Current version: `v2.8.0`
 
 ## 这是什么
 
@@ -21,7 +21,7 @@ MiSub 把多个机场订阅和手动添加的节点集中管理，按订阅组�
 
 本仓库是 salem-2007 在上游 v2.8.0 基础上的一次全面改造：界面、布局、安全和节点检测都重做过，但**数据结构、订阅链接和部署方式与上游完全兼容**，旧数据可直接升级。
 
-## 改造版功能
+## 功能
 
 ### 界面与布局
 
@@ -121,7 +121,7 @@ npm run test:run   # 单元测试
 
 ## 更新日志
 
-### v2.8.0 (改造版)
+### v2.8.0
 
 界面、布局、安全、节点检测与 TG AI 运维的全面改造，详见 [CHANGELOG.md](CHANGELOG.md)。
 
