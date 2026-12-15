@@ -500,7 +500,7 @@
 <style scoped>
     .collapse-enter-active,
     .collapse-leave-active {
-        transition: all 0.2s ease;
+        transition: opacity var(--duration-base) var(--ease-out), max-height var(--duration-base) var(--ease-in-out);
         overflow: hidden;
     }
 

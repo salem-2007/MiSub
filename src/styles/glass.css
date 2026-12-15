@@ -1,0 +1,214 @@
+/*
+ * Liquid Glass 材质 —— 三档 thin / regular / thick（PLAN §4）
+ *
+ * 三级降级阶梯：
+ * 1. 无 backdrop-filter：实色表面（默认即实色，@supports 内才半透明）
+ * 2. Safari / Firefox：blur + saturate 磨砂
+ * 3. Chromium：useGlass 给顶栏/主按钮/弹窗壳加 SVG feDisplacementMap 折射
+ *    （.glass-refract，backdrop-filter 由 JS 注入，见 composables/useGlass.js）
+ *
+ * 玻璃只给功能层；玻璃上不再叠玻璃，内层用 --surface-hover 等填充。
+ * 边缘高光：顶部 inset 高光 + 底部极淡暗边，上亮下暗。
+ */
+
+:root {
+    --glass-thin-bg: rgba(255, 255, 255, 0.6);
+    --glass-thin-blur: 10px;
+    --glass-thin-saturate: 150%;
+    --glass-regular-bg: rgba(250, 250, 251, 0.72);
+    --glass-regular-blur: 20px;
+    --glass-regular-saturate: 170%;
+    --glass-thick-bg: rgba(252, 252, 253, 0.84);
+    --glass-thick-blur: 34px;
+    --glass-thick-saturate: 180%;
+
+    --glass-border: rgba(16, 16, 20, 0.1);
+    /* 边缘色散：极淡冷色内描边，模拟液态玻璃边缘折射（借鉴思路，自有实现） */
+    --glass-edge: inset 1px 0 0 rgba(168, 188, 207, 0.35), inset -1px 0 0 rgba(255, 255, 255, 0.45);
+    --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.75),
+        inset 0 -1px 0 rgba(16, 16, 20, 0.05);
+    /* 无 backdrop-filter 时的实色兜底 */
+    --glass-solid: #fbfbfc;
+}
+
+html.dark {
+    --glass-thin-bg: rgba(34, 34, 42, 0.52);
+    --glass-regular-bg: rgba(28, 28, 35, 0.62);
+    --glass-thick-bg: rgba(30, 30, 38, 0.74);
+    --glass-border: rgba(255, 255, 255, 0.13);
+    --glass-edge: inset 1px 0 0 rgba(168, 188, 207, 0.22), inset -1px 0 0 rgba(255, 255, 255, 0.08);
+    --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.16),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.28);
+    --glass-solid: #1d1d24;
+}
+
+.glass-thin,
+.glass-regular,
+.glass-thick {
+    background: var(--glass-solid);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight), var(--glass-edge), var(--shadow-md);
+}
+
+.glass-thin {
+    box-shadow: var(--glass-highlight), var(--shadow-sm);
+}
+.glass-thick {
+    box-shadow: var(--glass-highlight), var(--shadow-xl);
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .glass-thin {
+        background: var(--glass-thin-bg);
+        -webkit-backdrop-filter: blur(var(--glass-thin-blur)) saturate(var(--glass-thin-saturate));
+        backdrop-filter: blur(var(--glass-thin-blur)) saturate(var(--glass-thin-saturate));
+    }
+    .glass-regular {
+        background: var(--glass-regular-bg);
+        -webkit-backdrop-filter: blur(var(--glass-regular-blur))
+            saturate(var(--glass-regular-saturate));
+        backdrop-filter: blur(var(--glass-regular-blur)) saturate(var(--glass-regular-saturate));
+    }
+    .glass-thick {
+        background: var(--glass-thick-bg);
+        -webkit-backdrop-filter: blur(var(--glass-thick-blur)) saturate(var(--glass-thick-saturate));
+        backdrop-filter: blur(var(--glass-thick-blur)) saturate(var(--glass-thick-saturate));
+    }
+}
+
+/* 移动端降低模糊半径，控制低端设备成本 */
+@media (max-width: 767px) {
+    :root {
+        --glass-regular-blur: 16px;
+        --glass-thick-blur: 24px;
+    }
+}
+
+/*
+ * 指针镜面高光：useGlass 在桌面 hover 时写入 --glass-mx/--glass-my（百分比）。
+ * 伪元素只做 radial 高光，不拦截事件；无 JS 时高光停在顶部中央且近乎不可见。
+ */
+.glass-specular {
+    position: relative;
+    isolation: isolate;
+}
+.glass-specular::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--duration-base) var(--ease-out);
+    background: radial-gradient(
+        240px circle at var(--glass-mx, 50%) var(--glass-my, 0%),
+        rgba(255, 255, 255, 0.28),
+        transparent 65%
+    );
+}
+html.dark .glass-specular::after {
+    background: radial-gradient(
+        240px circle at var(--glass-mx, 50%) var(--glass-my, 0%),
+        rgba(255, 255, 255, 0.13),
+        transparent 65%
+    );
+}
+@media (hover: hover) and (pointer: fine) {
+    .glass-specular:hover::after {
+        opacity: 1;
+    }
+}
+
+/* 内容层卡片：实底 standard material，不用玻璃 */
+.surface-card {
+    background: var(--surface-1);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--card-radius);
+    /* 高程只声明一次：内容卡用边框，不再叠阴影（浮层玻璃才用阴影） */
+}
+
+/* 胶囊控件与液态按压 */
+.pill-control {
+    border-radius: var(--radius-pill);
+    min-height: var(--control-h);
+    transition: transform var(--duration-base) var(--ease-spring),
+        background-color var(--duration-fast) var(--ease-out),
+        color var(--duration-fast) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
+}
+.pill-control:active {
+    transform: scale(0.97);
+}
+
+/* 无障碍降级 */
+@media (prefers-reduced-transparency: reduce) {
+    .glass-thin,
+    .glass-regular,
+    .glass-thick {
+        background: var(--glass-solid);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+    .glass-specular::after {
+        display: none;
+    }
+}
+
+@media (prefers-contrast: more) {
+    :root {
+        --border-subtle: rgba(16, 16, 20, 0.35);
+        --border-standard: rgba(16, 16, 20, 0.5);
+        --glass-border: rgba(16, 16, 20, 0.45);
+        --text-2: #26262e;
+        --text-3: #3d3d47;
+    }
+    html.dark {
+        --border-subtle: rgba(255, 255, 255, 0.4);
+        --border-standard: rgba(255, 255, 255, 0.55);
+        --glass-border: rgba(255, 255, 255, 0.5);
+        --text-2: #e8e8ee;
+        --text-3: #c9c9d4;
+    }
+    .glass-thin,
+    .glass-regular,
+    .glass-thick {
+        background: var(--glass-solid);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+    .glass-specular::after {
+        display: none;
+    }
+    :root, html.dark { --glass-edge: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    /* 保留 opacity/颜色过渡，去位移 */
+    .pill-control { transition: background-color 120ms linear, color 120ms linear, opacity 120ms linear; }
+    .glass-specular::after { transition: opacity 120ms linear; }
+    .pill-control:active {
+        transform: none;
+    }
+}
+
+/* 核心页面共享表单控件（内容层实底，触控 ≥44px） */
+.field-label { display:block; font-size:var(--caption-size); font-weight:650; color:var(--text-2); margin:0 0 6px; }
+.field-input, .field-select, .field-textarea {
+    width:100%; min-height:var(--field-h); box-sizing:border-box; padding:10px var(--field-pad-x);
+    border:1px solid var(--border-standard); border-radius:var(--field-radius);
+    background:var(--surface-1); color:var(--text-1); font-size:var(--body-size); font-family:inherit;
+}
+.field-textarea { line-height:1.55; resize:vertical; }
+.field-input::placeholder, .field-textarea::placeholder { color:var(--text-3); }
+.field-input:focus, .field-select:focus, .field-textarea:focus { border-color:var(--accent); outline:none; box-shadow:0 0 0 3px var(--accent-soft); }
+.field-hint { font-size:var(--micro-size); color:var(--text-3); margin:6px 0 0; line-height:1.55; }
+.field-error { font-size:var(--caption-size); color:var(--danger); margin:6px 0 0; line-height:1.55; }
+.check-row { display:flex; align-items:center; gap:10px; min-height:var(--control-h); cursor:pointer; color:var(--text-1); font-size:var(--body-size); }
+.check-row input[type='checkbox'] { width:20px; height:20px; flex-shrink:0; accent-color:var(--accent); }
+.core-panel { padding:var(--card-pad); border-radius:var(--card-radius); min-width:0; }
+.core-panel h2 { font-size:var(--section-title-size); margin:0 0 6px; color:var(--text-1); display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.core-panel .core-sub { font-size:var(--caption-size); color:var(--text-3); margin:0 0 14px; line-height:1.55; }
+.tag-chip { display:inline-flex; align-items:center; gap:5px; padding:3px 10px; border-radius:var(--radius-pill); background:var(--surface-hover); color:var(--text-2); font-size:var(--micro-size); font-weight:650; white-space:nowrap; }
+.tag-chip--danger { background:var(--danger-soft); color:var(--danger); }
+.tag-chip--warning { background:var(--warning-soft); color:var(--warning); }
+.tag-chip--success { background:var(--success-soft); color:var(--success); }
+.tag-chip--accent { background:var(--accent-soft); color:var(--accent); }

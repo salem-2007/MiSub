@@ -26,9 +26,9 @@
 </script>
 
 <template>
-    <div class="mb-5 flex items-start gap-3">
+    <div class="mb-4 flex items-start gap-3">
         <div
-            class="flex h-10 w-10 items-center justify-center rounded-xl"
+            class="flex h-10 w-10 items-center justify-center rounded-md"
             :class="toneClassMap[tone] || toneClassMap.indigo"
         >
             <slot name="icon" />

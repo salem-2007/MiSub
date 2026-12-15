@@ -1,0 +1,271 @@
+/*
+ * MiSub 设计 token —— 简洁色（黑白灰中性 + 单一低饱和石墨蓝灰强调）
+ *
+ * 规则：
+ * - 组件只引用语义 token，不写裸色值；primary 色阶（Tailwind @theme）与
+ *   这里的 --accent 同源，都是石墨蓝灰，禁用品牌紫与紫蓝渐变。
+ * - 玻璃只给功能层（侧栏/顶栏/底栏/抽屉/菜单/命令面板/主按钮），
+ *   内容层用实底 standard material（--surface-*）。
+ * - 明暗各一套：:root 为明色，html.dark 覆盖。
+ */
+
+:root {
+    color-scheme: light;
+
+    /* 字体 */
+    --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', Inter,
+        'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+    --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono',
+        monospace;
+
+    /* 中性色阶（简洁色基底） */
+    --neutral-0: #ffffff;
+    --neutral-50: #f7f7f8;
+    --neutral-100: #efeff1;
+    --neutral-200: #e3e3e7;
+    --neutral-300: #cfcfd6;
+    --neutral-400: #a7a7b3;
+    --neutral-500: #7c7c89;
+    --neutral-600: #5c5c68;
+    --neutral-700: #43434d;
+    --neutral-800: #2b2b33;
+    --neutral-900: #1a1a20;
+    --neutral-950: #101014;
+
+    /* 单一强调：石墨蓝灰（低饱和） */
+    --accent: #4e6072;
+    --accent-hover: #42536a;
+    --accent-soft: rgba(78, 96, 114, 0.1);
+    --accent-contrast: #ffffff;
+
+    /* 主按钮：近黑底白字（暗色反转为近白底黑字） */
+    --btn-primary-bg: #1a1a20;
+    --btn-primary-bg-hover: #2b2b33;
+    --btn-primary-text: #ffffff;
+
+    /* 页面与内容层（实底） */
+    --bg-page: #f2f2f4;
+    --surface-1: #ffffff;
+    --surface-2: #f7f7f8;
+    --surface-3: #efeff1;
+    --surface-hover: rgba(16, 16, 20, 0.045);
+    --surface-active: rgba(16, 16, 20, 0.08);
+
+    /* 文字 */
+    --text-1: #17171c;
+    --text-2: #4b4b56;
+    --text-3: #61616e; /* 明色各表面 ≥4.77:1（Impeccable 核查，见 docs/IMPECCABLE-REVIEW.md） */
+    --text-inverse: #ffffff;
+
+    /* 边框 */
+    --border-subtle: rgba(16, 16, 20, 0.08);
+    --border-standard: rgba(16, 16, 20, 0.13);
+    --border-strong: rgba(16, 16, 20, 0.22);
+
+    /* 语义状态（克制、低饱和） */
+    --success: #2e7d52;
+    --success-soft: rgba(46, 125, 82, 0.1);
+    --warning: #96660f;
+    --warning-soft: rgba(180, 124, 18, 0.12);
+    --danger: #b3372f;
+    --danger-soft: rgba(179, 55, 47, 0.09);
+    --info: #4e6072;
+    --info-soft: rgba(78, 96, 114, 0.1);
+
+    /* 焦点环：高对比外环 */
+    --selection-bg: rgba(78, 96, 114, 0.24);
+    --focus-ring-color: #17171c;
+    --focus-ring: 0 0 0 2px var(--bg-page), 0 0 0 4px var(--focus-ring-color);
+
+    /* 圆角：同心原则（子半径 = 父半径 - 内边距），卡片 20–32，控件胶囊 */
+    --radius-xs: 8px;
+    --radius-sm: 12px;
+    --radius-md: 16px;
+    --radius-lg: 20px;
+    --radius-xl: 24px;
+    --radius-2xl: 28px;
+    --radius-3xl: 32px;
+    --radius-pill: 999px;
+
+    /* 阴影（柔和、无彩色光晕） */
+    --shadow-sm: 0 1px 2px rgba(16, 16, 20, 0.05);
+    --shadow-md: 0 4px 16px rgba(16, 16, 20, 0.07), 0 1px 3px rgba(16, 16, 20, 0.05);
+    --shadow-lg: 0 16px 40px rgba(16, 16, 20, 0.12), 0 2px 8px rgba(16, 16, 20, 0.06);
+    --shadow-xl: 0 28px 64px rgba(16, 16, 20, 0.16), 0 4px 14px rgba(16, 16, 20, 0.07);
+
+    /* 动效：液态弹簧感，只动 transform/opacity */
+    /* Emil 校准：强 ease-out 入场、ease-in-out 位移、drawer 专用曲线；UI 时长 <300ms */
+    --ease-spring: cubic-bezier(0.32, 1.35, 0.45, 1);
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --duration-fast: 140ms;
+    --duration-base: 200ms;
+    --duration-slow: 280ms;
+
+    /*
+     * 布局节奏（全站唯一来源，后台/公开页/登录页共用；4pt 基准）
+     * - 容器：后台全宽上限 1240，公开页居中窄栏 1120（有意差异），登录卡 420。
+     * - 边距：--page-gutter 移动 16 / 桌面 24，顶栏/底栏/内容同内缩对齐。
+     * - 间距档：8 按钮行 · 12 卡片网格 · 16 页头与堆叠 · 24 大区块 · 40 公开页段落。
+     * - 卡片：padding 20 / radius 28（指标卡含流量卡统一）；
+     *   内层面板/横幅 radius 20；表单字段 radius 16；按钮/搜索/分段胶囊。
+     * - 控件高：标准 44（触控下限），大号 52（登录字段/公开搜索/移动底栏项）。
+     * - 字号层级：页题 28 · 区块题 16 · 正文 14 · 说明 13 · 微字 12 · 分组标 11。
+     */
+    --layout-max-admin: 1240px;
+    --layout-max-public: 1120px;
+    --layout-max-auth: 420px;
+    --page-gutter: 16px;
+    --page-pad-top: 20px;
+    --page-pad-bottom: 48px;
+    --chrome-offset: 12px;
+    --topbar-h: 60px;
+    --sidebar-w: 248px;
+    --sidebar-w-collapsed: 76px;
+    --sticky-top: calc(var(--chrome-offset) + var(--topbar-h) + 24px);
+    --head-gap: 16px;
+    --gap-actions: 8px;
+    --gap-grid: 12px;
+    --gap-stack: 16px;
+    --gap-section: 24px;
+    --gap-public-section: 40px;
+    --card-pad: 20px;
+    --card-pad-sm: 16px;
+    --card-pad-lg: 24px;
+    --hero-pad: 32px;
+    --card-radius: var(--radius-2xl);
+    --inner-radius: var(--radius-lg);
+    --field-radius: var(--radius-md);
+    --item-radius: var(--radius-md);
+    --sheet-radius: var(--radius-3xl);
+    --chrome-radius: var(--radius-3xl);
+    --control-h: 44px;
+    --control-h-lg: 52px;
+    --control-pad-x: 18px;
+    --icon-btn: 44px;
+    --field-h: 44px;
+    --field-pad-x: 14px;
+    --search-max: 480px;
+    --title-size: 28px;
+    --subtitle-size: 14px;
+    --section-title-size: 16px;
+    --sheet-title-size: 17px;
+    --body-size: 14px;
+    --caption-size: 13px;
+    --micro-size: 12px;
+    --label-size: 11px;
+    --brand-size: 16px;
+
+    /* 层级（收敛数值，不再军备竞赛；弹窗层保留高位兼容存量组件） */
+    --z-nav: 40;
+    --z-popover: 200;
+    --z-sheet: 300;
+    --z-command: 400;
+    --z-modal: 1000000;
+    --z-modal-popover: 1100000;
+    --z-toast: 1200000;
+    --mobile-nav-height: calc(4rem + max(env(safe-area-inset-bottom, 0px), 12px));
+
+    /* 背景色彩场（壁纸式、低饱和中性；预设见下方 data-bg） */
+    --wallpaper: radial-gradient(1100px 620px at 12% -10%, rgba(148, 163, 184, 0.32), transparent 62%),
+        radial-gradient(900px 560px at 96% 0%, rgba(203, 205, 212, 0.5), transparent 58%),
+        radial-gradient(1000px 720px at 55% 112%, rgba(178, 188, 200, 0.3), transparent 62%),
+        linear-gradient(180deg, #f4f4f6 0%, #ececef 100%);
+}
+
+html.dark {
+    color-scheme: dark;
+
+    --accent: #a8bccf;
+    --accent-hover: #bccddd;
+    --accent-soft: rgba(168, 188, 207, 0.14);
+    --accent-contrast: #101014;
+
+    --btn-primary-bg: #f2f2f4;
+    --btn-primary-bg-hover: #ffffff;
+    --btn-primary-text: #101014;
+
+    --bg-page: #101014;
+    --surface-1: #1b1b21;
+    --surface-2: #22222a;
+    --surface-3: #2b2b34;
+    --surface-hover: rgba(255, 255, 255, 0.055);
+    --surface-active: rgba(255, 255, 255, 0.1);
+
+    --text-1: #f2f2f4;
+    --text-2: #c6c6cf;
+    --text-3: #93939f;
+    --text-inverse: #101014;
+
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --border-standard: rgba(255, 255, 255, 0.14);
+    --border-strong: rgba(255, 255, 255, 0.26);
+
+    --success: #6fc795;
+    --success-soft: rgba(111, 199, 149, 0.13);
+    --warning: #d9ac55;
+    --warning-soft: rgba(217, 172, 85, 0.13);
+    --danger: #e07a72;
+    --danger-soft: rgba(224, 122, 114, 0.13);
+    --info: #a8bccf;
+    --info-soft: rgba(168, 188, 207, 0.13);
+
+    --selection-bg: rgba(168, 188, 207, 0.32);
+    --focus-ring-color: #f2f2f4;
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.3);
+    --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+    --shadow-xl: 0 28px 64px rgba(0, 0, 0, 0.58), 0 4px 14px rgba(0, 0, 0, 0.4);
+
+    --wallpaper: radial-gradient(1100px 620px at 12% -10%, rgba(94, 110, 128, 0.34), transparent 62%),
+        radial-gradient(900px 560px at 96% 0%, rgba(58, 58, 68, 0.55), transparent 58%),
+        radial-gradient(1000px 720px at 55% 112%, rgba(72, 86, 102, 0.3), transparent 62%),
+        linear-gradient(180deg, #141418 0%, #0d0d10 100%);
+}
+
+/* 背景预设（settings.backgroundPreset 持久化，旧数据缺失用 mist） */
+html[data-bg='stone'] {
+    --wallpaper: radial-gradient(1100px 620px at 10% -10%, rgba(196, 188, 175, 0.4), transparent 62%),
+        radial-gradient(900px 560px at 98% 4%, rgba(214, 210, 204, 0.55), transparent 58%),
+        radial-gradient(1000px 720px at 50% 114%, rgba(188, 180, 168, 0.34), transparent 62%),
+        linear-gradient(180deg, #f5f4f1 0%, #edebe7 100%);
+}
+html.dark[data-bg='stone'] {
+    --wallpaper: radial-gradient(1100px 620px at 10% -10%, rgba(122, 112, 98, 0.34), transparent 62%),
+        radial-gradient(900px 560px at 98% 4%, rgba(66, 62, 58, 0.55), transparent 58%),
+        radial-gradient(1000px 720px at 50% 114%, rgba(96, 88, 76, 0.3), transparent 62%),
+        linear-gradient(180deg, #161513 0%, #100f0e 100%);
+}
+html[data-bg='slate'] {
+    --wallpaper: radial-gradient(1100px 620px at 12% -10%, rgba(120, 138, 158, 0.42), transparent 62%),
+        radial-gradient(900px 560px at 96% 0%, rgba(168, 178, 192, 0.5), transparent 58%),
+        radial-gradient(1000px 720px at 55% 112%, rgba(132, 148, 168, 0.36), transparent 62%),
+        linear-gradient(180deg, #eef0f3 0%, #e2e6eb 100%);
+}
+html.dark[data-bg='slate'] {
+    --wallpaper: radial-gradient(1100px 620px at 12% -10%, rgba(74, 92, 112, 0.44), transparent 62%),
+        radial-gradient(900px 560px at 96% 0%, rgba(46, 54, 66, 0.6), transparent 58%),
+        radial-gradient(1000px 720px at 55% 112%, rgba(60, 74, 92, 0.36), transparent 62%),
+        linear-gradient(180deg, #12161c 0%, #0c0f13 100%);
+}
+html[data-bg='plain'] {
+    --wallpaper: linear-gradient(180deg, var(--bg-page), var(--bg-page));
+}
+
+/* 背景动态动画光晕色（低饱和中性，随预设/明暗变化；plain 不显示） */
+:root { --bg-glow-1: rgba(148, 163, 184, 0.34); --bg-glow-2: rgba(203, 205, 212, 0.42); }
+html.dark { --bg-glow-1: rgba(94, 110, 128, 0.36); --bg-glow-2: rgba(58, 58, 68, 0.5); }
+html[data-bg='stone'] { --bg-glow-1: rgba(196, 188, 175, 0.42); --bg-glow-2: rgba(214, 210, 204, 0.46); }
+html.dark[data-bg='stone'] { --bg-glow-1: rgba(122, 112, 98, 0.36); --bg-glow-2: rgba(66, 62, 58, 0.5); }
+html[data-bg='slate'] { --bg-glow-1: rgba(120, 138, 158, 0.44); --bg-glow-2: rgba(168, 178, 192, 0.42); }
+html.dark[data-bg='slate'] { --bg-glow-1: rgba(74, 92, 112, 0.46); --bg-glow-2: rgba(46, 54, 66, 0.54); }
+
+/* 桌面：页面边距与顶部留白放大一档（后台/公开页/登录页同步） */
+@media (min-width: 1024px) {
+    :root {
+        --page-gutter: 24px;
+        --page-pad-top: 24px;
+    }
+}

@@ -281,9 +281,10 @@ export function matchesRegexRules(name, rules) {
 export function ensureRegionInfo(record, enableEmoji = false) {
     if (record.regionZh) return record;
 
-    // 优先使用预解析的元数据
+    // 优先使用预解析的元数据（metadata.region 是中文地区名，如「香港」，
+    // 需转成地区代码 HK，否则模板变量 {region} 会渲染成中文名）
     let regionZh = record.metadata?.regionZh || extractNodeRegion(record.name);
-    let regionCode = record.metadata?.region || '';
+    let regionCode = record.metadata?.region ? toRegionCode(record.metadata.region) : '';
 
     if (regionZh === '其他' && record.server) {
         regionZh = extractNodeRegion(record.server);

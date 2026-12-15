@@ -58,12 +58,13 @@ import {
 import { handleProfileMode } from './profile-handler.js';
 import { getBuiltinTemplate } from './builtin-template-registry.js';
 import { assertPublicNetworkUrl } from '../security-utils.js';
+import { timingSafeEqualSync } from '../security/crypto-utils.js';
 
 function maskSensitiveLogValue(value) {
     const text = String(value ?? '');
     if (!text) return '';
-    if (text.length <= 8) return '***';
-    return `${text.slice(0, 4)}…${text.slice(-4)} (${text.length})`;
+    // 只记长度，不露任何 token 字符。
+    return `*** (${text.length})`;
 }
 
 const PROFILE_DOWNLOAD_COUNT_PREFIX = 'misub_profile_download_count_';
@@ -715,7 +716,7 @@ export async function handleMisubRequest(context) {
 
     if (profileIdentifier) {
         // [修正] 使用 config 變量
-        if (!token || token !== config.profileToken) {
+        if (!token || !timingSafeEqualSync(token, config.profileToken)) {
             // [伪装加固] 不使用裸 403/403 文本响应：403 会暴露「该地址存在一个受保护的服务」，
             // 与首页的伪装行为形成差异，可被扫描器识别。改为返回伪装页（或 404），
             // 与未授权的 SPA 路由行为保持一致。
@@ -880,7 +881,7 @@ export async function handleMisubRequest(context) {
         }
     } else {
         // [修正] 使用 config 變量
-        if (!token || token !== config.mytoken) {
+        if (!token || !timingSafeEqualSync(token, config.mytoken)) {
             // [伪装加固] 同 profile token：避免裸 403 暴露服务存在
             return (
                 createDisguiseResponse(settings?.disguise, request.url) ||
@@ -1001,7 +1002,6 @@ export async function handleMisubRequest(context) {
 
     // 定义刷新函数（用于后台刷新）
     const refreshNodes = async (isBackground = false) => {
-        const isDebugToken = token === 'b0b422857bb46aba65da8234c84f38c6';
         // 组合节点列表
         // 传递 context 对象以获取请求信息用于日志记录
         context.startTime = Date.now();
@@ -1295,6 +1295,7 @@ export async function handleMisubRequest(context) {
                         : [],
                     isMeta: isMetaCore(userAgentHeader, url.searchParams),
                     customDnsOverride: config.customDnsOverride || '',
+                    clashEnhance: config.clashEnhance || null,
                     dnsMode:
                         url.searchParams.get('dns-mode') ||
                         url.searchParams.get('dnsMode') ||
@@ -1479,6 +1480,7 @@ export async function handleMisubRequest(context) {
         regionOverrides: Array.isArray(config.regionOverrides) ? config.regionOverrides : [],
         isMeta: isMetaCore(userAgentHeader, url.searchParams),
         customDnsOverride: config.customDnsOverride || '',
+        clashEnhance: config.clashEnhance || null,
         dnsMode:
             url.searchParams.get('dns-mode') ||
             url.searchParams.get('dnsMode') ||

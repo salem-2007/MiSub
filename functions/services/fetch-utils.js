@@ -3,6 +3,8 @@
  * 提供自动重试、并发控制和超时处理
  */
 
+import { safeFetchSubscription, redactUrl } from '../modules/security-utils.js';
+
 const DEFAULT_RETRY_OPTIONS = {
     MAX_RETRIES: 2, // 最多重试 2 次
     BASE_DELAY: 1000, // 重试基础延迟 1 秒
@@ -21,13 +23,21 @@ export async function fetchWithRetry(url, init = {}, options = {}) {
         maxRetries = DEFAULT_RETRY_OPTIONS.MAX_RETRIES,
         baseDelay = DEFAULT_RETRY_OPTIONS.BASE_DELAY,
         retryableStatus = DEFAULT_RETRY_OPTIONS.RETRYABLE_STATUS,
+        // SSRF 统一出口参数：allowPrivateSubscriptionUrls 来自 settings（默认关）。
+        allowPrivateSubscriptionUrls = false,
+        timeoutMs,
+        maxBytes,
     } = options;
 
     let lastError;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-            const response = await fetch(url, init);
+            const response = await safeFetchSubscription(url, init, {
+                allowPrivate: allowPrivateSubscriptionUrls === true,
+                timeoutMs,
+                maxBytes,
+            });
 
             if (response.ok) {
                 return response;
@@ -47,6 +57,9 @@ export async function fetchWithRetry(url, init = {}, options = {}) {
             throw new Error(`HTTP ${response.status}`);
         } catch (error) {
             lastError = error;
+            if (error?.code === 'SSRF_BLOCKED' || error?.code === 'RESPONSE_TOO_LARGE') {
+                throw error;
+            }
             if (attempt === maxRetries) {
                 break;
             }
@@ -60,7 +73,7 @@ export async function fetchWithRetry(url, init = {}, options = {}) {
         }
     }
 
-    throw lastError || new Error(`Failed to fetch ${url} after ${maxRetries} retries`);
+    throw lastError || new Error(`Failed to fetch ${redactUrl(url)} after ${maxRetries} retries`);
 }
 
 /**

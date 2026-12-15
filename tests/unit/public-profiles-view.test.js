@@ -197,8 +197,7 @@ describe('PublicProfilesView hero loading state', () => {
 
         const renderer = wrapper.find('.custom-renderer-stub');
         expect(renderer.exists()).toBe(true);
-        expect(renderer.classes()).toContain('min-h-[100dvh]');
-        expect(renderer.classes()).toContain('w-full');
+        expect(renderer.classes()).toContain('public-custom-full');
         expect(renderer.classes()).not.toContain('max-w-7xl');
     });
 
@@ -292,7 +291,7 @@ describe('PublicProfilesView hero loading state', () => {
                 },
             });
             await flushPromises();
-            expect(wrapper.text()).toContain('Failed to load public profiles. Please try again.');
+            expect(wrapper.text()).toContain('Failed to load. Try again later.');
             expect(wrapper.text()).not.toContain('SECRET');
             expect(wrapper.find('button').text()).toContain('Retry');
         }
@@ -328,11 +327,11 @@ describe('PublicProfilesView hero loading state', () => {
                 },
             });
             await flushPromises();
-            expect(wrapper.text()).toContain('Failed to load public profiles. Please try again.');
+            expect(wrapper.text()).toContain('Failed to load. Try again later.');
             expect(wrapper.text()).not.toContain('SECRET');
             await wrapper.find('button').trigger('click');
             await flushPromises();
-            expect(wrapper.text()).toContain('No public profiles available');
+            expect(wrapper.text()).toContain('No public profiles');
         }
     );
 
@@ -362,7 +361,7 @@ describe('PublicProfilesView hero loading state', () => {
                 },
             });
             await flushPromises();
-            expect(wrapper.text()).toContain('No public profiles available');
+            expect(wrapper.text()).toContain('No public profiles');
         }
     );
 });

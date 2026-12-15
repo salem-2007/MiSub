@@ -1,5 +1,9 @@
 <script setup>
-    import { computed, ref } from 'vue';
+    import { computed, onMounted, ref } from 'vue';
+    import GlassButton from '../../../glass/GlassButton.vue';
+    import GlassIcon from '../../../glass/GlassIcon.vue';
+    import { api } from '../../../../lib/http.js';
+    import { useToastStore } from '../../../../stores/toast.js';
     import Switch from '../../../ui/Switch.vue';
     import CopyButton from '../../../ui/CopyButton.vue';
     import { useI18n } from '../../../../i18n/index.js';
@@ -64,6 +68,68 @@
         return `https://api.telegram.org/bot${botToken}/setWebhook?url=${encodeURIComponent(webhookUrl.value)}&secret_token=${encodeURIComponent(webhookSecret.value)}`;
     });
 
+    // ---- 机器人运维（并入本区块）：白名单 / webhook 状态与一键设置 / 运维开关 ----
+    const { showToast } = useToastStore();
+    const adminIdsStr = computed({
+        get() {
+            return (props.settings.telegramAdminChatIds || []).join(', ');
+        },
+        set(value) {
+            props.settings.telegramAdminChatIds = value
+                .split(/[,,\s]+/)
+                .map((id) => id.trim())
+                .filter(Boolean);
+        },
+    });
+    const telegramOps = computed({
+        get() {
+            if (!props.settings.telegramOps || typeof props.settings.telegramOps !== 'object') {
+                props.settings.telegramOps = {
+                    enabled: true,
+                    allowCommands: true,
+                    allowImport: true,
+                    notifyOnChange: false,
+                };
+            }
+            return props.settings.telegramOps;
+        },
+        set(value) {
+            props.settings.telegramOps = value;
+        },
+    });
+    const opsStatus = ref(null);
+    const opsStatusError = ref('');
+    const opsLoading = ref(false);
+    const settingWebhook = ref(false);
+    async function refreshOpsStatus() {
+        opsLoading.value = true;
+        opsStatusError.value = '';
+        try {
+            const result = await api.get('/api/telegram/ops/status');
+            opsStatus.value = result?.data || result || null;
+            if (result?.success === false) throw new Error(result.message || result.error || 'failed');
+        } catch (error) {
+            opsStatus.value = null;
+            opsStatusError.value = t('shell.core.tgStatusFailed', { message: error.message || '' });
+        } finally {
+            opsLoading.value = false;
+        }
+    }
+    async function setWebhook() {
+        settingWebhook.value = true;
+        try {
+            const result = await api.post('/api/telegram/ops/set-webhook', {});
+            if (result?.success === false) throw new Error(result.message || result.error || 'failed');
+            showToast(t('shell.core.tgWebhookDone'), 'success');
+            await refreshOpsStatus();
+        } catch (error) {
+            showToast(t('shell.core.tgWebhookFailed', { message: error.message || '' }), 'error');
+        } finally {
+            settingWebhook.value = false;
+        }
+    }
+    onMounted(refreshOpsStatus);
+
     const showSetupGuide = ref(false);
     const showUsageGuide = ref(false);
     const isTesting = ref(false);
@@ -107,7 +173,7 @@
 <template>
     <div class="space-y-6">
         <section
-            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-6 border border-gray-100/80 dark:border-white/10 shadow-sm space-y-4"
+            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-5 border border-gray-100/80 dark:border-white/10 shadow-sm space-y-4"
         >
             <div class="flex items-center justify-between gap-4">
                 <div>
@@ -208,7 +274,7 @@
         </section>
 
         <section
-            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-6 border border-gray-100/80 dark:border-white/10 shadow-sm space-y-6"
+            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-5 border border-gray-100/80 dark:border-white/10 shadow-sm space-y-6"
         >
             <div class="flex items-center justify-between gap-4">
                 <div>
@@ -400,5 +466,39 @@
                 </div>
             </div>
         </section>
+
+        <section class="surface-card core-panel">
+            <h2><GlassIcon name="shield" :size="18" /> {{ t('shell.core.tgOpsTitle') }}</h2>
+            <p class="core-sub">{{ t('shell.core.tgOpsHint') }}</p>
+            <label class="field-label" for="tg-admin-ids">{{ t('shell.core.tgAdminIds') }}</label>
+            <input id="tg-admin-ids" v-model="adminIdsStr" class="field-input" autocomplete="off" placeholder="123456789, 987654321" />
+            <p class="field-hint">{{ t('shell.core.tgAdminIdsHint') }}</p>
+            <div class="tg-ops-switches">
+                <label class="check-row"><input v-model="telegramOps.enabled" type="checkbox" />{{ t('shell.core.tgOpsEnabled') }}</label>
+                <label class="check-row"><input v-model="telegramOps.allowCommands" type="checkbox" :disabled="!telegramOps.enabled" />{{ t('shell.core.tgOpsCommands') }}</label>
+                <label class="check-row"><input v-model="telegramOps.allowImport" type="checkbox" :disabled="!telegramOps.enabled" />{{ t('shell.core.tgOpsImport') }}</label>
+                <label class="check-row"><input v-model="telegramOps.notifyOnChange" type="checkbox" :disabled="!telegramOps.enabled" />{{ t('shell.core.tgOpsNotify') }}</label>
+            </div>
+            <h3 class="tg-ops-subhead">{{ t('shell.core.tgWebhookStatus') }} <span class="tag-chip tag-chip--accent">{{ t('shell.core.immediate') }}</span></h3>
+            <p v-if="opsStatus" class="field-hint tg-ops-status">
+                <template v-if="opsStatus.webhookUrl || opsStatus.url">{{ opsStatus.webhookUrl || opsStatus.url }}</template>
+                <template v-if="opsStatus.pendingUpdateCount != null"> · pending {{ opsStatus.pendingUpdateCount }}</template>
+                <template v-if="opsStatus.botUsername"> · @{{ opsStatus.botUsername }}</template>
+                <template v-if="opsStatus.lastError"> · {{ opsStatus.lastError }}</template>
+            </p>
+            <p v-else class="field-hint">{{ opsStatusError || t('shell.core.tgWebhookUnknown') }}</p>
+            <div class="tg-ops-actions">
+                <GlassButton icon="link" :loading="settingWebhook" @click="setWebhook">{{ t('shell.core.tgWebhookSet') }}</GlassButton>
+                <GlassButton icon="refresh" :loading="opsLoading" @click="refreshOpsStatus">{{ t('shell.core.tgWebhookRefresh') }}</GlassButton>
+            </div>
+        </section>
     </div>
 </template>
+
+<style scoped>
+    .tg-ops-switches { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px 18px; margin: 12px 0 4px; }
+    @media (min-width: 720px) { .tg-ops-switches { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .tg-ops-subhead { font-size: 14px; margin: 18px 0 6px; color: var(--text-1); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .tg-ops-status { overflow-wrap: anywhere; }
+    .tg-ops-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+</style>

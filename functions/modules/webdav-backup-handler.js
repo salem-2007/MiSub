@@ -16,6 +16,8 @@ import {
     JSON_BODY_LIMITS,
     readJsonWithLimit,
 } from './utils.js';
+import { migrateSettings, migrateCollectionItems } from './security/settings-schema.js';
+import { readResponseArrayBufferWithLimit } from './security-utils.js';
 
 export const BACKUP_TYPE = 'misub-backup';
 export const BACKUP_VERSION = 1;
@@ -25,6 +27,27 @@ export const BACKUP_SCOPES = {
 };
 
 const RESTORE_SNAPSHOT_KEY = 'misub_restore_snapshot_latest';
+export const BACKUP_MAX_BYTES = 10 * 1024 * 1024;
+const BACKUP_MAX_ITEMS = 10000;
+/**
+ * 恢复时默认不覆盖的敏感字段：导入恶意/他人备份不能接管订阅链接、
+ * 外部 API、Cron、登录路径或通知机器人。显式传 overwriteTokens=true
+ * （前端勾选「同时恢复 Token 类设置」）才覆盖。
+ */
+export const BACKUP_PROTECTED_SETTINGS_FIELDS = [
+    'mytoken',
+    'profileToken',
+    'cronSecret',
+    'externalApi',
+    'customLoginPath',
+    'disguise',
+    'allowPrivateSubscriptionUrls',
+    'BotToken',
+    'ChatID',
+    'telegramAdminChatIds',
+    'aiOps',
+    'telegram_push_config',
+];
 const BACKUP_FILENAME_PREFIX = 'misub-backup-';
 const BACKUP_TIMEZONE_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DEFAULT_WEBDAV_CONFIG = {
@@ -68,10 +91,23 @@ function sanitizeRuntimeSecrets(settings = {}) {
     delete sanitized.cookieSecret;
     delete sanitized.COOKIE_SECRET;
     delete sanitized.sessionSecret;
+    delete sanitized.securityStatus;
+    delete sanitized.capabilities;
+    delete sanitized.adminPasswordHash;
+    delete sanitized.SYSTEM_ADMIN_PASSWORD_HASH;
     delete sanitized.lastBackupAt;
     delete sanitized.lastBackupStatus;
     delete sanitized.lastBackupMessage;
     delete sanitized.lastBackupFile;
+    // AI 运维 key 与 TG 推送凭据不进备份
+    if (sanitized.aiOps) sanitized.aiOps = { ...sanitized.aiOps, apiKey: '' };
+    if (sanitized.telegram_push_config) {
+        sanitized.telegram_push_config = {
+            ...sanitized.telegram_push_config,
+            bot_token: '',
+            webhook_secret: '',
+        };
+    }
     return sanitized;
 }
 
@@ -142,9 +178,39 @@ export async function buildBackupPayload(env, options = {}) {
     return payload;
 }
 
+function validateBackupCollection(items, label) {
+    if (!Array.isArray(items)) return [];
+    if (items.length > BACKUP_MAX_ITEMS) {
+        throw new Error(`备份文件${label}数量异常，已拒绝导入`);
+    }
+    for (const item of items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Error(`备份文件${label}结构无效，已拒绝导入`);
+        }
+    }
+    return items;
+}
+
 export function normalizeBackupPayload(raw) {
-    if (!raw || typeof raw !== 'object') {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         throw new Error('无效的备份文件格式');
+    }
+    // 大小校验（序列化后估算；HTTP 入口另有 body 上限，WebDAV 拉取另有流式上限）。
+    let serializedBytes = 0;
+    try {
+        serializedBytes = new TextEncoder().encode(JSON.stringify(raw)).length;
+    } catch (_) {
+        throw new Error('无效的备份文件格式');
+    }
+    if (serializedBytes > BACKUP_MAX_BYTES) {
+        throw new Error('备份文件过大，已拒绝导入');
+    }
+    // 版本识别：高于当前支持版本拒绝，避免新格式被旧逻辑误读；无 version 的旧格式兼容。
+    if (raw.version !== undefined && raw.version !== null) {
+        const version = Number(raw.version);
+        if (!Number.isFinite(version) || version < 0 || version > BACKUP_VERSION) {
+            throw new Error('备份文件版本不受支持，请升级 MiSub 后再导入');
+        }
     }
 
     // New unified format.
@@ -153,9 +219,9 @@ export function normalizeBackupPayload(raw) {
             ...raw,
             scope: normalizeScope(raw.scope),
             data: {
-                subscriptions: Array.isArray(raw.data.subscriptions) ? raw.data.subscriptions : [],
-                profiles: Array.isArray(raw.data.profiles) ? raw.data.profiles : [],
-                ruleTemplates: Array.isArray(raw.data.ruleTemplates) ? raw.data.ruleTemplates : [],
+                subscriptions: validateBackupCollection(raw.data.subscriptions, '订阅'),
+                profiles: validateBackupCollection(raw.data.profiles, '订阅组'),
+                ruleTemplates: validateBackupCollection(raw.data.ruleTemplates, '规则模板'),
                 settings:
                     raw.data.settings && typeof raw.data.settings === 'object'
                         ? raw.data.settings
@@ -174,12 +240,15 @@ export function normalizeBackupPayload(raw) {
             exportedAt: raw.exportedAt || new Date().toISOString(),
             source: { storageType: 'legacy-local', trigger: 'import' },
             data: {
-                subscriptions: [
-                    ...raw.subscriptions,
-                    ...(Array.isArray(raw.manualNodes) ? raw.manualNodes : []),
-                ],
-                profiles: Array.isArray(raw.profiles) ? raw.profiles : [],
-                ruleTemplates: Array.isArray(raw.ruleTemplates) ? raw.ruleTemplates : [],
+                subscriptions: validateBackupCollection(
+                    [
+                        ...raw.subscriptions,
+                        ...(Array.isArray(raw.manualNodes) ? raw.manualNodes : []),
+                    ],
+                    '订阅'
+                ),
+                profiles: validateBackupCollection(raw.profiles, '订阅组'),
+                ruleTemplates: validateBackupCollection(raw.ruleTemplates, '规则模板'),
                 settings: null,
             },
         };
@@ -254,6 +323,8 @@ export async function restoreBackupPayload(env, rawPayload, options = {}) {
         await createPreRestoreSnapshot(env, storageAdapter, scope);
     }
 
+    payload.data.subscriptions = migrateCollectionItems(payload.data.subscriptions).items;
+    payload.data.profiles = migrateCollectionItems(payload.data.profiles).items;
     await syncCollection(storageAdapter, 'subscriptions', payload.data.subscriptions);
     await syncCollection(storageAdapter, 'profiles', payload.data.profiles);
     await storageAdapter.put(
@@ -261,6 +332,7 @@ export async function restoreBackupPayload(env, rawPayload, options = {}) {
         Array.isArray(payload.data.ruleTemplates) ? payload.data.ruleTemplates : []
     );
 
+    let preservedProtectedFields = [];
     if (scope === BACKUP_SCOPES.DATA_AND_SETTINGS && payload.data.settings) {
         const currentSettings = (await storageAdapter.get(KV_KEY_SETTINGS)) || {};
         const restoredSettings = sanitizeSettingsForRestore(payload.data.settings);
@@ -268,7 +340,19 @@ export async function restoreBackupPayload(env, rawPayload, options = {}) {
             ...restoredSettings,
             webdavBackup: currentSettings.webdavBackup,
         };
-        await storageAdapter.put(KV_KEY_SETTINGS, finalSettings);
+        const overwriteTokens =
+            options.overwriteTokens === true || options.overwriteSensitiveSettings === true;
+        if (!overwriteTokens) {
+            for (const field of BACKUP_PROTECTED_SETTINGS_FIELDS) {
+                if (field in currentSettings) {
+                    finalSettings[field] = currentSettings[field];
+                    preservedProtectedFields.push(field);
+                } else {
+                    delete finalSettings[field];
+                }
+            }
+        }
+        await storageAdapter.put(KV_KEY_SETTINGS, migrateSettings(finalSettings).settings);
         SettingsCache.clear();
     }
 
@@ -282,6 +366,7 @@ export async function restoreBackupPayload(env, rawPayload, options = {}) {
             ruleTemplates: payload.data.ruleTemplates.length,
             settings: scope === BACKUP_SCOPES.DATA_AND_SETTINGS && !!payload.data.settings,
         },
+        preservedProtectedFields,
     };
 }
 
@@ -504,7 +589,10 @@ export async function handleBackupRestore(request, env) {
     try {
         const body = await readJsonWithLimit(request, JSON_BODY_LIMITS.large);
         const payload = body?.payload || body?.backup || body;
-        const result = await restoreBackupPayload(env, payload, { scope: body?.scope });
+        const result = await restoreBackupPayload(env, payload, {
+            scope: body?.scope,
+            overwriteTokens: body?.overwriteTokens === true,
+        });
         return createJsonResponse(result);
     } catch (error) {
         return createJsonResponse(
@@ -559,7 +647,8 @@ export async function fetchWebdavBackupFile(env, filePath) {
     const config = normalizeWebdavConfig(settings);
     const response = await webdavFetch(config, filePath, { method: 'GET' });
     if (!response.ok) throw new Error(`读取 WebDAV 备份失败: HTTP ${response.status}`);
-    return response.json();
+    const buffer = await readResponseArrayBufferWithLimit(response, BACKUP_MAX_BYTES);
+    return JSON.parse(new TextDecoder('utf-8').decode(buffer));
 }
 
 export async function handleWebdavRestore(request, env) {
@@ -568,7 +657,10 @@ export async function handleWebdavRestore(request, env) {
         const body = await readJsonWithLimit(request, JSON_BODY_LIMITS.large);
         const payload =
             body.payload || (body.file ? await fetchWebdavBackupFile(env, body.file) : null);
-        const result = await restoreBackupPayload(env, payload, { scope: body.scope });
+        const result = await restoreBackupPayload(env, payload, {
+            scope: body.scope,
+            overwriteTokens: body.overwriteTokens === true,
+        });
         return createJsonResponse(result);
     } catch (error) {
         return createJsonResponse(

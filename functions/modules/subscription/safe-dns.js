@@ -21,6 +21,7 @@ const SAFE_DNS_FIELDS = [
     'fake-ip-range',
     'fake-ip-filter-mode',
     'fake-ip-ttl',
+    'fake-ip-filter',
     'use-hosts',
     'use-system-hosts',
 ];

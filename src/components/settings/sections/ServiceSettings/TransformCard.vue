@@ -276,7 +276,7 @@
         </div>
 
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-xs dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-xs dark:border-white/10 dark:bg-gray-900/70"
         >
             <SectionHeader
                 :title="t('settings.transformRulesTitle')"

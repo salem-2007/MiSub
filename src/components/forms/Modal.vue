@@ -145,7 +145,7 @@
         <Transition name="modal-fade">
             <div
                 v-if="show"
-                class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+                class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 sm:p-6"
                 :style="{ zIndex: zIndexStyle }"
                 @pointerdown.capture="handleBackdropPointerDown"
                 @click="handleBackdropClick"
@@ -158,7 +158,7 @@
                         v-if="show"
                         ref="modalPanelRef"
                         tabindex="-1"
-                        class="bg-white/90 dark:bg-gray-900/90 backdrop-blur-xl misub-radius-lg shadow-2xl w-full text-left ring-1 ring-black/5 dark:ring-white/10 flex flex-col max-h-[85vh] lg:max-h-[90vh] border border-white/20 dark:border-white/5 focus-visible:outline-none"
+                        class="bg-white/90 dark:bg-gray-900/90 backdrop-blur-xl rounded-[var(--sheet-radius)] shadow-2xl w-full text-left ring-1 ring-black/5 dark:ring-white/10 flex flex-col max-h-[85vh] lg:max-h-[90vh] border border-white/20 dark:border-white/5 focus-visible:outline-none"
                         :class="{
                             'max-w-sm': size === 'sm',
                             'max-w-md': size === 'md',
@@ -172,16 +172,16 @@
                         }"
                         @click.stop
                     >
-                        <div :id="titleId" class="shrink-0 px-4 pt-5 pb-3 sm:px-6 sm:pt-6 sm:pb-4">
+                        <div :id="titleId" class="shrink-0 px-5 pt-5 pb-2">
                             <slot name="title">
-                                <h3 class="text-lg font-bold text-gray-900 dark:text-white">
+                                <h3 class="text-[17px] font-bold text-gray-900 dark:text-white">
                                     {{ t('common.confirmAction') }}
                                 </h3>
                             </slot>
                         </div>
 
                         <div
-                            class="min-h-0 grow overflow-y-auto overscroll-contain px-4 pb-5 sm:px-6 sm:pb-6"
+                            class="min-h-0 grow overflow-y-auto overscroll-contain px-5 pb-5"
                         >
                             <slot name="body">
                                 <p class="text-sm text-gray-500 dark:text-gray-400">
@@ -191,12 +191,12 @@
                         </div>
 
                         <div
-                            class="flex shrink-0 justify-end gap-3 border-t border-gray-200 px-4 py-4 dark:border-gray-700 sm:px-6 sm:py-5"
+                            class="flex shrink-0 justify-end gap-2 border-t border-gray-200 px-5 py-4 dark:border-gray-700"
                         >
                             <slot name="footer">
                                 <button
                                     @click="emit('update:show', false)"
-                                    class="px-4 py-2 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-semibold text-sm misub-radius-lg transition-colors"
+                                    class="min-h-11 px-5 rounded-full bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-semibold text-sm transition-colors"
                                 >
                                     {{ cancelLabel }}
                                 </button>
@@ -207,7 +207,7 @@
                                         (confirmKeyword && confirmInput !== confirmKeyword)
                                     "
                                     :title="confirmDisabled ? confirmTitle : t('actions.confirm')"
-                                    class="px-4 py-2 text-white font-semibold text-sm misub-radius-lg transition-colors disabled:bg-gray-400 dark:disabled:bg-gray-600 disabled:opacity-70 disabled:cursor-not-allowed"
+                                    class="min-h-11 px-5 rounded-full text-white font-semibold text-sm transition-colors disabled:bg-gray-400 dark:disabled:bg-gray-600 disabled:opacity-70 disabled:cursor-not-allowed"
                                     :class="
                                         confirmVariant === 'danger'
                                             ? 'bg-red-600 hover:bg-red-700'
@@ -238,12 +238,12 @@
 
     .modal-inner-enter-active,
     .modal-inner-leave-active {
-        transition: all 0.3s ease-out;
+        transition: opacity var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
     }
 
     .modal-inner-enter-active,
     .modal-inner-leave-active {
-        transition: all 0.25s ease;
+        transition: opacity var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
     }
 
     .modal-inner-enter-from,

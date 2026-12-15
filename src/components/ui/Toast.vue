@@ -136,7 +136,7 @@
     .toast-move,
     .toast-enter-active,
     .toast-leave-active {
-        transition: all 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+        transition: opacity var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
         width: 100%;
     }
 

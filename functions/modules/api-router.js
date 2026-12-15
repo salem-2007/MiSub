@@ -16,9 +16,15 @@ import {
     authMiddleware,
     handleLogin,
     handleLogout,
+    handleLogoutAll,
     getAuthSessionDiagnostic,
     getLoginPasswordDiagnostic,
 } from './auth-middleware.js';
+import {
+    handleAuthProviders,
+    handleGithubOAuthStart,
+    handleGithubOAuthCallback,
+} from './security/github-oauth.js';
 import {
     handleDataRequest,
     handleMisubsSave,
@@ -28,6 +34,7 @@ import {
     handlePublicProfilesRequest,
     handlePublicConfig,
     handleUpdatePassword,
+    buildSecurityStatus,
 } from './api-handler.js';
 import { handleRuleTemplatesRequest } from './rule-template-handler.js';
 import {
@@ -72,7 +79,13 @@ import {
 } from './handlers/guestbook-handler.js';
 import { handleGithubReleaseRequest } from './handlers/github-proxy-handler.js'; // [NEW] Import handler
 import { handleParseSubscription } from './parse-subscription-handler.js';
-import { safeFetchPublicUrl, validatePublicFetchUrl, redactUrl } from './security-utils.js';
+import {
+    safeFetchPublicUrl,
+    validatePublicFetchUrl,
+    redactUrl,
+    readResponseArrayBufferWithLimit,
+} from './security-utils.js';
+import { SettingsCache } from '../storage-adapter.js';
 import { normalizeSubconverterBackend } from './subscription/main-handler.js';
 import { maybeRunScheduledTasks } from './scheduled-task-runner.js';
 import { handleExternalNodesCallbackRequest } from '../services/external-nodes-callback-service.js';
@@ -242,12 +255,28 @@ export async function handleApiRequest(request, env, context = null) {
         return await handleLogin(request, env);
     }
 
+    // 登录方式探测（公开，只回布尔，不泄露 OAuth secret/白名单）
+    if (path === '/auth/providers') {
+        if (request.method !== 'GET') return createErrorResponse('Method Not Allowed', 405);
+        return handleAuthProviders(env);
+    }
+
+    // GitHub OAuth 登录（未配置时接口返回未启用）
+    if (path === '/auth/github') {
+        if (request.method !== 'GET') return createErrorResponse('Method Not Allowed', 405);
+        return await handleGithubOAuthStart(request, env);
+    }
+    if (path === '/auth/github/callback') {
+        if (request.method !== 'GET') return createErrorResponse('Method Not Allowed', 405);
+        return await handleGithubOAuthCallback(request, env);
+    }
+
     if (path === '/public_config' || path === '/config') {
         return await handlePublicConfig(request, env);
     }
 
     if (path === '/public/profiles') {
-        return await handlePublicProfilesRequest(env);
+        return await handlePublicProfilesRequest(request, env);
     }
 
     if (path === '/public/preview') {
@@ -268,7 +297,7 @@ export async function handleApiRequest(request, env, context = null) {
     // Telegram Push Bot Webhook (公开接口，内部验证)
     if (path === '/telegram/webhook') {
         const { handleTelegramWebhook } = await import('./handlers/telegram-webhook-handler.js');
-        return await handleTelegramWebhook(request, env);
+        return await handleTelegramWebhook(request, env, context);
     }
 
     // Error report endpoint (public)
@@ -332,6 +361,31 @@ export async function handleApiRequest(request, env, context = null) {
 
     if (!(await authMiddleware(request, env))) {
         return createJsonResponse({ error: 'Unauthorized' }, 401);
+    }
+
+    // 注销所有设备（session version +1，全部旧令牌失效）
+    if (path === '/auth/logout-all' || path === '/logout-all') {
+        return await handleLogoutAll(request, env);
+    }
+
+    // 安全状态标记：默认密码/默认 token/内网开关/OAuth（只回布尔与来源枚举）
+    if (path === '/security/status') {
+        if (request.method !== 'GET') return createErrorResponse('Method Not Allowed', 405);
+        const settings = (await SettingsCache.get(env).catch(() => null)) || {};
+        return createJsonResponse({
+            success: true,
+            data: await buildSecurityStatus(env, settings),
+        });
+    }
+
+    // Telegram 运维状态与一键设置 webhook（需登录；POST 写请求由全局 CSRF Origin 中间件校验）
+    if (path === '/telegram/ops/status') {
+        const { handleTelegramOpsStatus } = await import('./telegram-ops.js');
+        return await handleTelegramOpsStatus(request, env);
+    }
+    if (path === '/telegram/ops/set-webhook') {
+        const { handleTelegramOpsSetWebhook } = await import('./telegram-ops.js');
+        return await handleTelegramOpsSetWebhook(request, env);
     }
 
     // Auth-only route for client management (POST, DELETE, etc.)
@@ -418,7 +472,8 @@ export async function handleApiRequest(request, env, context = null) {
                 },
             });
         } catch (e) {
-            return createJsonResponse({ success: false, error: e.message });
+            console.error('[API Error /kv_test]', e?.message || e);
+            return createJsonResponse({ success: false, error: 'KV 诊断失败' });
         }
     }
 
@@ -707,7 +762,8 @@ export async function handleExternalFetchRequest(request, env) {
         );
     }
 
-    const { url: externalUrl, timeout = 15000 } = requestData;
+    const { url: externalUrl } = requestData;
+    const timeout = Math.min(Math.max(Number(requestData.timeout) || 15000, 1000), 30000);
 
     if (!externalUrl || typeof externalUrl !== 'string') {
         return createErrorResponse(
@@ -768,12 +824,8 @@ export async function handleExternalFetchRequest(request, env) {
 
         const contentType = response.headers.get('content-type') || '';
 
-        // 读取响应体并生成 Base64 兜底内容
-        const buffer = await response.arrayBuffer();
-        if (buffer.byteLength > 10 * 1024 * 1024) {
-            // 10MB limit
-            return createErrorResponse('Response content too large (max 10MB limit)', 413);
-        }
+        // 读取响应体（流式上限 10MB）并生成 Base64 兜底内容
+        const buffer = await readResponseArrayBufferWithLimit(response, 10 * 1024 * 1024);
 
         const content = new TextDecoder('utf-8').decode(buffer);
         const contentBase64 = encodeArrayBufferToBase64(buffer);
@@ -819,7 +871,7 @@ export async function handleExternalFetchRequest(request, env) {
             errorType: errorDetails.type,
         });
 
-        return createErrorResponse(errorMessage, 500);
+        return createErrorResponse(errorMessage, error.status === 413 ? 413 : 500);
     }
 }
 

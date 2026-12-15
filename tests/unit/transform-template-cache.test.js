@@ -81,13 +81,16 @@ describe('Transform template cache', () => {
 
         await fetchTransformTemplate(storage, 'https://example.com/template.yaml');
 
-        expect(fetch).toHaveBeenCalledWith('https://example.com/template.yaml', {
-            headers: {
-                'User-Agent': 'MiSub-Template-Fetch/1.0',
-                'If-None-Match': '"cached"',
-                'If-Modified-Since': 'Wed, 13 May 2026 00:00:00 GMT',
-            },
-        });
+        // 统一 SSRF 出口：手动重定向 + 超时 signal，条件请求头保持不变。
+        // 出口以 fetch(Request) 调用（恢复既有契约），断言从 Request 上读。
+        expect(fetch).toHaveBeenCalledTimes(1);
+        const [calledRequest] = fetch.mock.calls[0];
+        expect(calledRequest.url).toBe('https://example.com/template.yaml');
+        expect(calledRequest.redirect).toBe('manual');
+        const calledHeaders = calledRequest.headers;
+        expect(calledHeaders.get('User-Agent')).toBe('MiSub-Template-Fetch/1.0');
+        expect(calledHeaders.get('If-None-Match')).toBe('"cached"');
+        expect(calledHeaders.get('If-Modified-Since')).toBe('Wed, 13 May 2026 00:00:00 GMT');
     });
 
     it('reads revalidation settings from storage adapter env when available', async () => {

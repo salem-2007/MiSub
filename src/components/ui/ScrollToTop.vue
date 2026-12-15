@@ -52,13 +52,13 @@
 <style scoped>
     .scroll-top-enter-active,
     .scroll-top-leave-active {
-        transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        transition: opacity var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
     }
 
     .scroll-top-enter-from,
     .scroll-top-leave-to {
         opacity: 0;
-        transform: translateY(20px) scale(0.8);
+        transform: translateY(12px) scale(0.95);
     }
 
     @media (prefers-reduced-motion: reduce) {

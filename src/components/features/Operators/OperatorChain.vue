@@ -6,6 +6,7 @@
     import SortEditor from './components/SortEditor.vue';
     import DedupEditor from './components/DedupEditor.vue';
     import { useToastStore } from '../../../stores/toast.js';
+    import GlassIcon from '../../glass/GlassIcon.vue';
 
     const props = defineProps({
         modelValue: {
@@ -214,6 +215,18 @@
         emit('update:modelValue', newList);
     };
 
+    const dragIndex = ref(null);
+    const onDragDrop = (index) => {
+        if (dragIndex.value === null || dragIndex.value === index) return;
+        const newList = [...props.modelValue];
+        const [moved] = newList.splice(dragIndex.value, 1);
+        newList.splice(index, 0, moved);
+        emit('update:modelValue', newList);
+        expandedIndex.value = index;
+        dragIndex.value = null;
+    };
+    const operatorIconName = (type) =>
+        ({ filter: 'search', rename: 'fileText', script: 'sliders', sort: 'rules', dedup: 'copy' })[type] || 'rules';
     const operatorLabel = (type) => t(`operators.${type}`);
     const operatorTypes = ['filter', 'rename', 'script', 'sort', 'dedup'];
 
@@ -267,12 +280,12 @@
         <!-- Migration Suggestion Card -->
         <div
             v-if="canMigrate"
-            class="group relative mb-6 overflow-hidden rounded-xl border border-amber-200/50 bg-gradient-to-br from-amber-50 to-orange-50 p-5 dark:border-amber-500/20 dark:from-amber-900/10 dark:to-orange-900/10"
+            class="group relative mb-4 overflow-hidden rounded-lg border border-amber-200/50 bg-gradient-to-br from-amber-50 to-orange-50 p-5 dark:border-amber-500/20 dark:from-amber-900/10 dark:to-orange-900/10"
         >
             <div class="relative z-10 flex items-center justify-between gap-4">
                 <div class="flex items-center gap-4">
                     <div
-                        class="w-10 h-10 rounded-2xl bg-amber-500 text-white flex items-center justify-center shadow-lg shadow-amber-500/20"
+                        class="w-10 h-10 rounded-md bg-amber-500 text-white flex items-center justify-center shadow-lg shadow-amber-500/20"
                     >
                         <svg
                             xmlns="http://www.w3.org/2000/svg"
@@ -300,7 +313,7 @@
                 </div>
                 <button
                     @click="migrateFromLegacy"
-                    class="whitespace-nowrap rounded-xl bg-amber-500 px-5 py-2 text-[11px] font-bold text-white shadow-md shadow-amber-500/20 transition-all hover:bg-amber-600 active:scale-95"
+                    class="whitespace-nowrap rounded-full bg-amber-500 min-h-11 px-5 text-xs font-bold text-white shadow-md shadow-amber-500/20 transition-all hover:bg-amber-600 active:scale-95"
                 >
                     {{ t('operators.migrateNow') }}
                 </button>
@@ -322,10 +335,10 @@
 
         <div
             v-if="modelValue.length === 0 && !canMigrate"
-            class="rounded-2xl border-2 border-dashed border-gray-200 bg-gray-50/30 py-12 text-center dark:border-gray-800 dark:bg-gray-900/10"
+            class="rounded-lg border-2 border-dashed border-gray-200 bg-gray-50/30 py-12 text-center dark:border-gray-800 dark:bg-gray-900/10"
         >
             <div
-                class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-gray-100 text-gray-500 dark:text-gray-400 dark:bg-gray-800"
+                class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-md bg-gray-100 text-gray-500 dark:text-gray-400 dark:bg-gray-800"
             >
                 <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -353,29 +366,32 @@
                 v-for="(op, index) in modelValue"
                 :key="op.id || index"
                 :class="[
-                    'group overflow-hidden rounded-2xl border bg-white transition-all dark:bg-gray-800',
+                    'group overflow-hidden rounded-lg border bg-white transition-all dark:bg-gray-800',
                     expandedIndex === index
                         ? 'border-indigo-500/50 ring-4 ring-indigo-500/5 shadow-xl'
                         : 'border-gray-100 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600',
                     !op.enabled && 'opacity-60 grayscale-[0.5]',
                 ]"
+                draggable="true"
+                @dragstart="dragIndex = index"
+                @dragover.prevent
+                @drop.prevent="onDragDrop(index)"
             >
                 <!-- Compact Header -->
                 <div
                     @click="toggleExpand(index)"
-                    class="cursor-pointer select-none p-4 active:bg-gray-50 dark:active:bg-gray-900 sm:p-3"
+                    class="cursor-pointer select-none p-4 active:bg-gray-50 dark:active:bg-gray-900"
                 >
                     <div class="flex items-start justify-between gap-3 sm:items-center">
                         <div class="flex items-center gap-3 min-w-0">
                             <div
                                 :class="[
-                                    'w-8 h-8 flex items-center justify-center rounded-xl border shadow-sm transition-colors',
+                                    'w-8 h-8 flex items-center justify-center rounded-md border shadow-sm transition-colors',
                                     expandedIndex === index
                                         ? 'bg-indigo-600 border-indigo-500 text-white'
                                         : 'bg-gray-50 dark:bg-gray-900 border-gray-100 dark:border-gray-700 text-gray-500 dark:text-gray-400',
                                 ]"
-                                v-html="getOperatorIcon(op.type)"
-                            ></div>
+><GlassIcon :name="operatorIconName(op.type)" :size="16" /></div>
                             <div>
                                 <div class="flex items-center gap-2">
                                     <h4 class="font-bold text-sm text-gray-900 dark:text-white">

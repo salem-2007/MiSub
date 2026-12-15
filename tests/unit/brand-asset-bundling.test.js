@@ -33,11 +33,10 @@ describe('品牌图标使用打包资源', () => {
         wrapper.unmount();
     });
 
-    it('登录页图标同样不直接引用 /logo.png', () => {
+    it('登录页无品牌图标且不引用 /logo.png（伪装不暴露站点特征）', () => {
         const wrapper = mountWithPlugins(Login, { props: { login: async () => true } });
-        const img = wrapper.get('img');
-        expect(img.attributes('src')).not.toBe('/logo.png');
-        expect(img.attributes('src')).toMatch(/logo/i);
+        expect(wrapper.find('img').exists()).toBe(false);
+        expect(wrapper.html()).not.toContain('/logo.png');
         wrapper.unmount();
     });
 });

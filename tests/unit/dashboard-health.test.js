@@ -83,15 +83,15 @@ describe('dashboard health helpers', () => {
         });
 
         expect(items.find((item) => item.id === 'auto-token')).toMatchObject({
-            actionRoute: '/dashboard/settings',
+            actionRoute: '/settings/basic',
             actionQuery: { focus: 'mytoken' },
         });
         expect(items.find((item) => item.id === 'subscription-errors')).toMatchObject({
-            actionRoute: '/dashboard/subscriptions',
+            actionRoute: '/sources',
             actionQuery: { status: 'error' },
         });
         expect(items.find((item) => item.id === 'disabled-subscriptions')).toMatchObject({
-            actionRoute: '/dashboard/subscriptions',
+            actionRoute: '/sources',
             actionQuery: { status: 'disabled' },
         });
     });

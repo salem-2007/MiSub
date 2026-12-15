@@ -32,7 +32,7 @@ describe('profile subscription selection', () => {
         setActivePinia(createPinia());
     });
 
-    it('only displays enabled airport subscriptions', () => {
+    it('only displays enabled airport subscriptions', async () => {
         const wrapper = mount(ProfileModal, {
             props: {
                 show: true,
@@ -66,10 +66,13 @@ describe('profile subscription selection', () => {
                     ProfileForm: true,
                     NodeSelector: true,
                     Draggable: true,
+                    Teleport: { template: '<div><slot /></div>' },
                 },
             },
         });
 
+        const stepButtons = wrapper.findAll('.profile-step');
+        await stepButtons[1].trigger('click');
         expect(wrapper.text()).toContain('Enabled Airport');
         expect(wrapper.text()).not.toContain('Disabled Airport');
     });

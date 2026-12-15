@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="MiSub">
+  <!-- MiSub logo: 中性石墨底 + 白色 M 折线，折点即节点；简洁色，无渐变 -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#17171c"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="3"/>
+  <path d="M128 360 V152 L256 280 L384 152 V360" fill="none" stroke="#f7f7f8" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="256" cy="280" r="17" fill="#a8bccf"/>
+</svg>

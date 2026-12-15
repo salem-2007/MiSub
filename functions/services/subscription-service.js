@@ -15,8 +15,12 @@ import {
     isLocalProxyEndpoint,
 } from '../utils/node-utils.js';
 import { runOperatorChain } from '../utils/operator-runner.js';
-import { createTimeoutFetch } from '../modules/utils.js';
-import { assertPublicNetworkUrl } from '../modules/security-utils.js';
+import {
+    assertPublicNetworkUrl,
+    safeFetchSubscription,
+    readResponseArrayBufferWithLimit,
+    redactUrl,
+} from '../modules/security-utils.js';
 import { isSuspiciousNodeCountDrop } from './node-cache-service.js';
 import {
     ensureSnapshotForOutput,
@@ -286,16 +290,19 @@ export async function fetchAirportSiteTitle(rootDomain, options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
-        const response = await fetch(`https://${domain}/`, {
-            method: 'GET',
-            headers: {
-                'User-Agent':
-                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
-                Accept: 'text/html,application/xhtml+xml',
+        const response = await safeFetchSubscription(
+            `https://${domain}/`,
+            {
+                method: 'GET',
+                headers: {
+                    'User-Agent':
+                        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+                    Accept: 'text/html,application/xhtml+xml',
+                },
+                signal: controller.signal,
             },
-            redirect: 'follow',
-            signal: controller.signal,
-        });
+            { timeoutMs: timeout, maxBytes: 1024 * 1024 }
+        );
         if (!response.ok) return '';
 
         // 只读前 64KB，标题一定在 <head> 里
@@ -497,6 +504,7 @@ async function fetchWithRetry(url, init = {}, options = {}) {
         maxRetries = FETCH_CONFIG.MAX_RETRIES,
         baseDelay = FETCH_CONFIG.BASE_DELAY,
         retryableStatus = FETCH_CONFIG.RETRYABLE_STATUS,
+        allowPrivateSubscriptionUrls = false,
     } = options;
 
     let lastError;
@@ -504,7 +512,10 @@ async function fetchWithRetry(url, init = {}, options = {}) {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-            const response = await createTimeoutFetch(url, init, timeout);
+            const response = await safeFetchSubscription(url, init, {
+                allowPrivate: allowPrivateSubscriptionUrls === true,
+                timeoutMs: timeout,
+            });
 
             // 检查是否需要重试（可重试的 HTTP 状态码）
             if (!response.ok && retryableStatus.includes(response.status)) {
@@ -541,6 +552,9 @@ async function fetchWithRetry(url, init = {}, options = {}) {
         } catch (error) {
             lastError = error;
 
+            if (error?.code === 'SSRF_BLOCKED' || error?.code === 'RESPONSE_TOO_LARGE') {
+                throw error;
+            }
             if (attempt === maxRetries) {
                 throw error;
             }
@@ -796,7 +810,8 @@ export async function generateCombinedNodeList(
             const requestHeaders = { 'User-Agent': processedUserAgent };
 
             // [Fetch Proxy] 获取单点订阅专属拉取代理前缀
-            assertPublicNetworkUrl(sub.url);
+            const allowPrivateSubscriptionUrls = config?.allowPrivateSubscriptionUrls === true;
+            assertPublicNetworkUrl(sub.url, { allowPrivate: allowPrivateSubscriptionUrls });
             let requestUrl = sub.url;
 
             // 只有开启保护性缓存节点时才加时间戳绕过强缓存 (如 Cloudflare Edge Cache)
@@ -813,11 +828,14 @@ export async function generateCombinedNodeList(
             if (sub.fetchProxy && typeof sub.fetchProxy === 'string' && sub.fetchProxy.trim()) {
                 requestUrl = buildFetchProxyUrl(sub.fetchProxy, sub.url, processedUserAgent);
             }
-            requestUrl = assertPublicNetworkUrl(requestUrl).toString();
+            requestUrl = assertPublicNetworkUrl(requestUrl, {
+                allowPrivate: allowPrivateSubscriptionUrls,
+            }).toString();
 
-            const response = await fetchWithRetry(requestUrl, {
-                headers: requestHeaders,
-                redirect: 'follow',
+            const response = await fetchWithRetry(
+                requestUrl,
+                {
+                    headers: requestHeaders,
                 ...(skipCertVerify
                     ? {
                           cf: {
@@ -826,14 +844,16 @@ export async function generateCombinedNodeList(
                               validateCertificate: false,
                           },
                       }
-                    : {}),
-            });
+                        : {}),
+                },
+                { allowPrivateSubscriptionUrls }
+            );
 
             if (!response.ok) {
                 recordEmptyRuntimeInfo();
                 return (await readCachedNodes()).join('\n');
             }
-            const buffer = await response.arrayBuffer();
+            const buffer = await readResponseArrayBufferWithLimit(response);
             let text = new TextDecoder('utf-8').decode(buffer);
 
             text = await decodeBase64Content(text);
@@ -871,7 +891,7 @@ export async function generateCombinedNodeList(
             ) {
                 const cachedNodes = await readCachedNodes();
                 console.warn(
-                    `[Subscription] Rejecting suspicious node-count drop for ${sub.id || sub.url} (${knownNodeCount} known -> ${upstreamRealNodeCount} fetched)`
+                    `[Subscription] Rejecting suspicious node-count drop for ${sub.id || redactUrl(sub.url)} (${knownNodeCount} known -> ${upstreamRealNodeCount} fetched)`
                 );
                 if (cachedNodes.length > 0) return cachedNodes.join('\n');
                 // Do not write nodeCount=0 here: this response is suspicious,
@@ -889,7 +909,7 @@ export async function generateCombinedNodeList(
                     isSuspiciousNodeCountDrop(cached?.nodes?.length || 0, realNodes.length)
                 ) {
                     console.warn(
-                        `[SubscriptionCache] Refusing suspicious node-count drop for ${sub.id || sub.url} (${cached.nodes.length} -> ${realNodes.length})`
+                        `[SubscriptionCache] Refusing suspicious node-count drop for ${sub.id || redactUrl(sub.url)} (${cached.nodes.length} -> ${realNodes.length})`
                     );
                     return cached.nodes.join('\n');
                 }

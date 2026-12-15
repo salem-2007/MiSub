@@ -36,8 +36,6 @@ export * from './profiles';
 export const ComponentMap = {
     // 布局组件
     Layout: {
-        Header: () => import('./layout/Header.vue'),
-        Footer: () => import('./layout/Footer.vue'),
         AdaptiveGrid: () => import('./layout/AdaptiveGrid.vue'),
         DashboardSkeleton: () => import('./layout/DashboardSkeleton.vue'),
     },

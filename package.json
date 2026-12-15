@@ -16,8 +16,10 @@
     "lint": "eslint functions src"
   },
   "dependencies": {
+    "@thegw/liquidglass-vue": "^0.5.3",
     "dompurify": "^3.2.6",
     "js-yaml": "^4.1.0",
+    "motion-v": "2.14.1",
     "pinia": "^3.0.3",
     "qrcode": "^1.5.4",
     "vue": "^3.5.18",

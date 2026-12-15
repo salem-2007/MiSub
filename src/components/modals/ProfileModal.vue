@@ -1,6 +1,9 @@
 <script setup>
     import { ref, watch, computed } from 'vue';
-    import Modal from '../forms/Modal.vue';
+    import GlassSheet from '../glass/GlassSheet.vue';
+    import GlassButton from '../glass/GlassButton.vue';
+    import GlassIcon from '../glass/GlassIcon.vue';
+    import ProfileLinks from '../features/ProfileLinks.vue';
     import ProfileForm from './ProfileModal/ProfileForm.vue';
     import SubscriptionSelector from './ProfileModal/SubscriptionSelector.vue';
     import SubProfileSelector from './ProfileModal/SubProfileSelector.vue';
@@ -33,6 +36,22 @@
     const activeResourceTab = ref('subscriptions');
     const activeManualNodeGroupFilter = ref(null);
     const showAdvanced = ref(false);
+    const step = ref(0);
+    const rulesMode = ref('inherit');
+    const savedProfile = ref(null);
+    const saving = ref(false);
+    const stepLabels = computed(() => [
+        t('shell.core.stepBasic'),
+        t('shell.core.stepSources'),
+        t('shell.core.stepRules'),
+        t('shell.core.stepOutput'),
+    ]);
+    const selectedSourceCount = computed(
+        () =>
+            (localProfile.value.subscriptions?.length || 0) +
+            (localProfile.value.manualNodes?.length || 0) +
+            (localProfile.value.subProfiles?.length || 0)
+    );
     const uiText = computed(() => ({
         prefixTitle: t('profileModal.nodeNameVisibility'),
         manualPrefixLabel: t('profileModal.manualPrefixText'),
@@ -219,6 +238,9 @@
     watch(
         () => props.profile,
         (newProfile) => {
+            step.value = 0;
+            savedProfile.value = null;
+            rulesMode.value = newProfile?.operators?.length ? 'custom' : 'inherit';
             if (newProfile) {
                 const profileCopy = JSON.parse(JSON.stringify(newProfile));
                 // Format date for input[type=date]
@@ -327,8 +349,34 @@
                 profileToSave.expiresAt = '';
             }
         }
-        // 顺序已由用户通过拖拽确定，无需额外排序
-        emit('save', profileToSave);
+        if (rulesMode.value === 'inherit') profileToSave.operators = [];
+        return profileToSave;
+    };
+
+    const saveAndOutput = async () => {
+        if (!localProfile.value.name?.trim()) {
+            step.value = 0;
+            emit('save', { ...localProfile.value, name: '' });
+            return;
+        }
+        saving.value = true;
+        try {
+            const profileToSave = handleConfirm();
+            // 父级同步写入 store 并返回保存后的对象（含新 id/linkId），随后落盘
+            emit('save', profileToSave, { keepOpen: true });
+            savedProfile.value = { ...profileToSave };
+            // 从 store 找回权威对象（新组 id 由父级生成并 unshift 到队首）
+            const stored =
+                (dataStore.profiles || []).find((item) => item.id === profileToSave.id) ||
+                ((dataStore.profiles || [])[0]?.name === profileToSave.name
+                    ? dataStore.profiles[0]
+                    : null);
+            if (stored) savedProfile.value = stored;
+            await dataStore.saveData();
+            step.value = 3;
+        } finally {
+            saving.value = false;
+        }
     };
 
     const toggleSelection = (listName, id) => {
@@ -361,45 +409,29 @@
 </script>
 
 <template>
-    <Modal
+    <GlassSheet
         :show="show"
+        wide
+        :title="isNew ? t('profiles.addTitle') : t('profiles.editTitle')"
         @update:show="emit('update:show', $event)"
-        @confirm="handleConfirm"
-        :close-on-confirm="false"
-        size="6xl"
     >
-        <template #title>
-            <div class="flex items-center gap-3">
-                <div class="p-2 misub-radius-lg bg-indigo-500/10">
-                    <!-- Folder Icon for Profile -->
-                    <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        class="h-6 w-6 text-indigo-500"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        stroke-width="2"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
-                        />
-                    </svg>
-                </div>
-                <div>
-                    <h3 class="text-lg font-bold text-gray-800 dark:text-white">
-                        {{ isNew ? t('profiles.addTitle') : t('profiles.editTitle') }}
-                    </h3>
-                    <p class="mt-0.5 text-sm text-gray-500 dark:text-gray-400">
-                        {{ t('profiles.modalDescription') }}
-                    </p>
-                </div>
-            </div>
-        </template>
-        <template #body>
+        <nav class="profile-steps" :aria-label="t('shell.profiles')">
+            <button
+                v-for="(label, index) in stepLabels"
+                :key="label"
+                type="button"
+                class="profile-step"
+                :class="{ 'profile-step--active': step === index }"
+                :aria-current="step === index ? 'step' : undefined"
+                @click="step = index"
+            >
+                <span class="profile-step-num">{{ index + 1 }}</span>{{ label }}
+            </button>
+        </nav>
             <div v-if="localProfile" class="space-y-6">
                 <ProfileForm
+                    v-if="step === 0"
+                    section="basic"
                     :local-profile="localProfile"
                     :show-advanced="showAdvanced"
                     :ui-text="uiText"
@@ -409,6 +441,8 @@
                     @toggle-advanced="showAdvanced = !showAdvanced"
                 />
 
+                <template v-if="step === 1">
+                <p class="profile-selected-count">{{ t('shell.core.selectedSources', { count: selectedSourceCount }) }}</p>
                 <!-- 资源类型 Tab 切换栏 -->
                 <div class="border-b border-gray-200 dark:border-gray-700">
                     <nav
@@ -425,7 +459,7 @@
                                 'whitespace-nowrap pb-3 px-2 border-b-2 font-medium text-sm flex items-center gap-1.5 transition-colors cursor-pointer',
                             ]"
                         >
-                            <span>📡 {{ t('profileModal.tabSubscriptions') }}</span>
+                            <GlassIcon name="subscriptions" :size="15" /><span>{{ t('profileModal.tabSubscriptions') }}</span>
                             <span
                                 v-if="localProfile.subscriptions?.length"
                                 class="ml-1 px-1.5 py-0.2 rounded-full text-xs bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 font-semibold"
@@ -444,7 +478,7 @@
                                 'whitespace-nowrap pb-3 px-2 border-b-2 font-medium text-sm flex items-center gap-1.5 transition-colors cursor-pointer',
                             ]"
                         >
-                            <span>🧩 {{ t('profileModal.tabSubProfiles') }}</span>
+                            <GlassIcon name="profiles" :size="15" /><span>{{ t('profileModal.tabSubProfiles') }}</span>
                             <span
                                 v-if="localProfile.subProfiles?.length"
                                 class="ml-1 px-1.5 py-0.2 rounded-full text-xs bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 font-semibold"
@@ -463,7 +497,7 @@
                                 'whitespace-nowrap pb-3 px-2 border-b-2 font-medium text-sm flex items-center gap-1.5 transition-colors cursor-pointer',
                             ]"
                         >
-                            <span>📌 {{ t('profileModal.tabManualNodes') }}</span>
+                            <GlassIcon name="nodes" :size="15" /><span>{{ t('profileModal.tabManualNodes') }}</span>
                             <span
                                 v-if="localProfile.manualNodes?.length"
                                 class="ml-1 px-1.5 py-0.2 rounded-full text-xs bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 font-semibold"
@@ -482,7 +516,7 @@
                                 'whitespace-nowrap pb-3 px-2 border-b-2 font-medium text-sm flex items-center gap-1.5 transition-colors cursor-pointer',
                             ]"
                         >
-                            <span>⚡ {{ t('profileModal.tabAll') }}</span>
+                            <GlassIcon name="refresh" :size="15" /><span>{{ t('profileModal.tabAll') }}</span>
                         </button>
                     </nav>
                 </div>
@@ -551,7 +585,59 @@
                         />
                     </div>
                 </div>
+                </template>
+
+                <template v-if="step === 2">
+                    <div class="profile-rules-mode" role="radiogroup" :aria-label="t('shell.core.stepRules')">
+                        <button type="button" role="radio" :aria-checked="rulesMode === 'inherit'" :class="{ 'profile-step--active': rulesMode === 'inherit' }" class="profile-step" @click="rulesMode = 'inherit'">{{ t('shell.core.inheritGlobal') }}</button>
+                        <button type="button" role="radio" :aria-checked="rulesMode === 'custom'" :class="{ 'profile-step--active': rulesMode === 'custom' }" class="profile-step" @click="rulesMode = 'custom'">{{ t('shell.core.customRules') }}</button>
+                    </div>
+                    <p class="field-hint">{{ rulesMode === 'inherit' ? t('shell.core.rulesInheritHint') : t('shell.core.rulesCustomHint') }}</p>
+                    <ProfileForm
+                        section="rules"
+                        :local-profile="localProfile"
+                        :show-advanced="true"
+                        :ui-text="uiText"
+                        :prefix-toggle-options="prefixToggleOptions"
+                        :group-prefix-toggle-options="groupPrefixToggleOptions"
+                        :global-settings="dataStore.settings"
+                    />
+                </template>
+
+                <template v-if="step === 3">
+                    <p class="field-hint">{{ t('shell.core.outputHint') }}</p>
+                    <ProfileLinks
+                        v-if="savedProfile || localProfile.id"
+                        :profile="savedProfile || localProfile"
+                        :token="dataStore.settings?.profileToken || ''"
+                    />
+                    <p v-else class="field-error">{{ t('shell.core.outputNeedSave') }}</p>
+                </template>
             </div>
+        <template #footer>
+            <GlassButton v-if="step > 0" @click="step -= 1">{{ t('shell.core.prevStep') }}</GlassButton>
+            <GlassButton v-if="step < 2" @click="step += 1">{{ t('shell.core.nextStep') }}</GlassButton>
+            <GlassButton v-if="step < 3" variant="primary" :loading="saving" @click="saveAndOutput">
+                {{ t('shell.core.saveAndOutput') }}
+            </GlassButton>
+            <GlassButton v-else variant="primary" @click="emit('update:show', false)">{{ t('shell.core.done') }}</GlassButton>
         </template>
-    </Modal>
+    </GlassSheet>
 </template>
+
+<style scoped>
+    .profile-steps { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 18px; }
+    .profile-step {
+        display: inline-flex; align-items: center; gap: 7px; min-height: 44px;
+        padding: 8px 14px; border: 1px solid var(--border-standard); border-radius: var(--radius-pill);
+        background: var(--surface-1); color: var(--text-2); font-size: 13px; font-weight: 650; cursor: pointer;
+    }
+    .profile-step--active { background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: transparent; }
+    .profile-step-num {
+        width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+        border-radius: 50%; background: var(--surface-hover); font-size: 11px;
+    }
+    .profile-step--active .profile-step-num { background: var(--surface-active); }
+    .profile-selected-count { font-size: 13px; font-weight: 650; color: var(--accent); margin: 0 0 10px; }
+    .profile-rules-mode { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+</style>

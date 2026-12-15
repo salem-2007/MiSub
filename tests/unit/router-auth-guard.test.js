@@ -15,7 +15,7 @@ describe('router authentication guard', () => {
         await router.push('/dashboard');
 
         expect(router.currentRoute.value.path).toBe('/admin-login');
-        expect(router.currentRoute.value.query.redirect).toBe('/dashboard');
+        expect(router.currentRoute.value.query.redirect).toBe('/overview'); // 旧 /dashboard 重定向到概览
     });
 
     it('allows authenticated users to enter protected routes', async () => {
@@ -23,7 +23,7 @@ describe('router authentication guard', () => {
 
         await router.push('/dashboard');
 
-        expect(router.currentRoute.value.path).toBe('/dashboard');
+        expect(router.currentRoute.value.path).toBe('/overview'); // 旧 /dashboard 重定向到概览
     });
 
     it('does not block public routes while the session is loading', async () => {

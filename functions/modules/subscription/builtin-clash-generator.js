@@ -10,9 +10,17 @@ import { isMetaCore } from './user-agent-utils.js';
 import { DNS_PROXY_GROUP, resolveSafeDnsConfig } from './safe-dns.js';
 import { DEFAULT_SNIFFER_CONFIG } from './sniffing-config.js';
 import {
+    normalizeClashEnhance,
+    applyGroupToggles,
+    applyCustomRules,
+    applyChainGroups,
+    buildListeners,
+    dnsPresetOverride,
+} from './clash-enhance.js';
+import {
     POLICY_GROUPS,
     RULE_SETS,
-    getBuiltinRules,
+    translateRuleLine,
     getRemoteProviderDefinitions,
     DEFAULT_SELECT_GROUP,
     DEFAULT_RELAY_GROUP,
@@ -176,14 +184,36 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
     // 生成 YAML
     try {
         const levelKey = (ruleLevel || 'std').toUpperCase();
-        const rawRules = isHiddifyClient
+        // Clash 增强层（默认关闭，关闭时以下全部原样直通，旧输出不变）
+        const enhance = normalizeClashEnhance(options.clashEnhance);
+        let rawRuleLines = isHiddifyClient
             ? ['MATCH,🚀 节点选择']
-            : getBuiltinRules(levelKey, 'clash', options);
+            : [...(RULE_SETS[levelKey] || RULE_SETS.STD)];
 
         // 生成策略组并执行引用修剪
         const policyGroupsFactory = POLICY_GROUPS[levelKey] || POLICY_GROUPS.STD;
         let proxyGroups = policyGroupsFactory(proxies, options);
+        if (enhance.enabled && !isHiddifyClient) {
+            const toggled = applyGroupToggles(
+                proxyGroups,
+                rawRuleLines,
+                POLICY_GROUPS.FULL(proxies, options),
+                enhance
+            );
+            proxyGroups = toggled.groups;
+            rawRuleLines = toggled.ruleLines;
+            const validTargets = new Set([
+                ...proxyGroups.map((grp) => grp.name),
+                ...proxies.map((p) => p.name),
+                'DIRECT',
+                'REJECT',
+            ]);
+            rawRuleLines = applyCustomRules(rawRuleLines, enhance, validTargets);
+        }
         proxyGroups = pruneProxyGroups(proxyGroups, proxies);
+        const rawRules = rawRuleLines
+            .map((line) => translateRuleLine(line, 'clash', options))
+            .filter(Boolean);
 
         // 提取远程 Provider 定义。Hiddify 4.x 的 Clash 转 sing-box 解析对 rule-providers 兼容性较差，
         // 自动识别为 Hiddify 时降级为纯 MATCH 规则，避免导入时报 unable to determine config format。
@@ -214,8 +244,29 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
             }
         }
 
+        // 链式代理组（增强层）：在 RELAY 档处理之后追加，互不干扰
+        if (enhance.enabled) {
+            const chained = applyChainGroups({
+                proxies: publicProxies,
+                groups: proxyGroups,
+                enhance,
+                mihomo: enableMihomoSyntax,
+            });
+            publicProxies = chained.proxies;
+            proxyGroups = pruneProxyGroups(chained.groups, publicProxies);
+        }
+        const listeners = buildListeners(
+            enhance,
+            new Set([...proxyGroups.map((grp) => grp.name), ...publicProxies.map((p) => p.name)])
+        );
+
         // 基础配置：安全默认值，不再依赖 KV 覆盖才能避免 DNS 递归。
-        const dnsConfig = resolveSafeDnsConfig(options.customDnsOverride || '', {
+        // DNS 预设只在用户没有整段 customDnsOverride 时生效，仍走安全解析。
+        const dnsInput =
+            options.customDnsOverride && String(options.customDnsOverride).trim()
+                ? options.customDnsOverride
+                : dnsPresetOverride(enhance.dnsPreset) || options.customDnsOverride || '';
+        const dnsConfig = resolveSafeDnsConfig(dnsInput, {
             mode: options.dnsMode,
             proxyGroup: DNS_PROXY_GROUP,
             subscriptionDnsPolicies: options.subscriptionDnsPolicies || [],
@@ -239,6 +290,7 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
 
             dns: dnsConfig,
 
+            ...(listeners.length ? { listeners } : {}),
             proxies: publicProxies,
             profile: {
                 'store-selected': true,

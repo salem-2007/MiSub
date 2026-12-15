@@ -281,6 +281,7 @@ describe('api-handler storage helper usage', () => {
         expect(putSubscription).toHaveBeenCalledWith({
             id: 'sub-new',
             name: 'Sub New',
+            schemaVersion: 1,
             url: 'https://new.example.com',
             sortIndex: 0,
         });
@@ -288,6 +289,7 @@ describe('api-handler storage helper usage', () => {
         expect(putProfile).toHaveBeenCalledWith({
             id: 'profile-new',
             name: 'Profile New',
+            schemaVersion: 1,
             subscriptions: [],
             manualNodes: [],
             subProfiles: [],
@@ -447,6 +449,7 @@ describe('api-handler storage helper usage', () => {
         expect(putSubscription).toHaveBeenCalledWith({
             id: 'sub-cached',
             name: 'Cached Sub',
+            schemaVersion: 1,
             url: 'https://a.example.com/sub',
             enableNodeCache: true,
             sortIndex: 0,

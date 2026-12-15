@@ -113,7 +113,7 @@
                         variant: 'danger',
                     });
                     if (!confirmed) return;
-                    const result = await api.post('/api/backup/restore', { payload, scope });
+                    const result = await api.post('/api/backup/restore', { payload, scope, overwriteTokens: false });
                     if (!result.success)
                         throw new Error(result.message || t('settings.webdavRestoreFailed'));
                     showToast(t('settings.webdavRestoreSuccessReload'), 'success');
@@ -182,7 +182,7 @@
 
 <template>
     <div
-        class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+        class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
     >
         <div class="mb-5 flex items-start gap-3">
             <div

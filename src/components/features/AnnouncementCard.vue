@@ -128,11 +128,11 @@
                 :style="{ background: typeConfig.glow }"
             ></div>
 
-            <div class="relative p-5 sm:p-6 z-10 flex flex-col sm:flex-row gap-5">
+            <div class="relative p-5 z-10 flex flex-col sm:flex-row gap-5">
                 <!-- Icon Area -->
                 <div class="shrink-0">
                     <div
-                        class="w-12 h-12 rounded-2xl flex items-center justify-center text-white shadow-lg transition-transform duration-500 group-hover:scale-110 group-hover:rotate-3"
+                        class="w-12 h-12 rounded-md flex items-center justify-center text-white shadow-lg transition-transform duration-500 group-hover:scale-110 group-hover:rotate-3"
                         :class="typeConfig.iconBg"
                     >
                         <svg
@@ -250,19 +250,16 @@
 
 <style scoped>
     .announcement-glass {
-        transition:
-            transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1),
-            box-shadow 0.3s ease;
+        transition: transform var(--duration-slow) var(--ease-out);
     }
 
-    .announcement-glass:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 12px 30px -10px rgba(0, 0, 0, 0.15);
+    @media (hover: hover) and (pointer: fine) {
+        .announcement-glass:hover { transform: translateY(-2px); }
     }
 
     .fade-slide-enter-active,
     .fade-slide-leave-active {
-        transition: all 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+        transition: opacity var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
     }
 
     .fade-slide-enter-from,

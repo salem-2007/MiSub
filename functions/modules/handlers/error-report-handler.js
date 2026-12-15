@@ -9,6 +9,7 @@ import {
     JSON_BODY_LIMITS,
     readJsonWithLimit,
 } from '../utils.js';
+import { redactLogText, redactSensitiveObject, redactUrl } from '../security-utils.js';
 
 const ERROR_REPORT_KV_KEY = 'misub_error_reports';
 const MAX_REPORT_ENTRIES = 100;
@@ -34,9 +35,10 @@ function safeString(value, limit) {
 function safeAdditionalData(value) {
     if (!value) return null;
     try {
-        const json = JSON.stringify(value);
+        const redacted = redactSensitiveObject(value);
+        const json = JSON.stringify(redacted);
         if (json.length > MAX_ADDITIONAL_LENGTH) return null;
-        return value;
+        return redacted;
     } catch {
         return null;
     }
@@ -98,10 +100,11 @@ export async function handleErrorReportRequest(request, env) {
         const report = {
             id: crypto.randomUUID(),
             receivedAt: new Date().toISOString(),
-            message: safeString(body?.message, MAX_MESSAGE_LENGTH) || 'Unknown error',
+            message: redactLogText(safeString(body?.message, MAX_MESSAGE_LENGTH)) || 'Unknown error',
             context: safeString(body?.context, 200),
-            stack: safeString(body?.stack, MAX_STACK_LENGTH),
-            url: safeString(body?.url, 500),
+            stack: redactLogText(safeString(body?.stack, MAX_STACK_LENGTH)),
+            // URL 路径可能含订阅 token，落盘前脱敏。
+            url: redactUrl(safeString(body?.url, 500)),
             userAgent: safeString(body?.userAgent, 300),
             additionalData: safeAdditionalData(body?.additionalData),
             origin: safeString(request.headers.get('Origin'), 200),

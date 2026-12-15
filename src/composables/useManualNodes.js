@@ -123,6 +123,8 @@ export function useManualNodes(markDirty) {
     function addNode(node) {
         const normalizedNode = {
             ...node,
+            // 添加时间（可选字段，旧数据缺失时排序排最后；旧版代码忽略）
+            createdAt: node.createdAt || new Date().toISOString(),
             isManualNode: true,
             group: normalizeManualNodeGroupName(node.group),
         };
@@ -178,7 +180,7 @@ export function useManualNodes(markDirty) {
         const normalizedGroupName = normalizeManualNodeGroupName(groupName);
         // Reverse insert so they appear in correct order when unshifted
         for (let i = nodes.length - 1; i >= 0; i--) {
-            const node = { ...nodes[i] };
+            const node = { createdAt: new Date().toISOString(), ...nodes[i] };
             node.group = normalizeManualNodeGroupName(normalizedGroupName || node.group);
             dataStore.addSubscription(node);
         }

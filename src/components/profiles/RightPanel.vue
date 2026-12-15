@@ -42,7 +42,7 @@
                 id: 'main-token',
                 title: t('dashboard.linkCard.mainTokenTitle'),
                 description: t('dashboard.linkCard.mainTokenDesc'),
-                to: '/dashboard/settings?focus=mytoken',
+                to: '/settings/basic?focus=mytoken',
             });
         }
         if (!hasProfiles.value) {
@@ -50,7 +50,7 @@
                 id: 'profile',
                 title: t('dashboard.linkCard.profileTitle'),
                 description: t('dashboard.linkCard.profileDesc'),
-                to: '/dashboard/subscriptions?focus=profiles',
+                to: '/profiles?focus=profiles',
             });
         }
         if (hasProfiles.value && !profileTokenReady.value) {
@@ -58,7 +58,7 @@
                 id: 'profile-token',
                 title: t('dashboard.linkCard.profileTokenTitle'),
                 description: t('dashboard.linkCard.profileTokenDesc'),
-                to: '/dashboard/settings?focus=profileToken',
+                to: '/settings/basic?focus=profileToken',
             });
         }
         return tasks;
@@ -253,7 +253,7 @@
                 <span v-if="!isLinkValid">
                     {{ t('dashboard.linkCard.fixedTokenHint', { name: requiredToken.name }) }}
                     <router-link
-                        to="/dashboard/settings"
+                        to="/settings/basic"
                         class="font-bold underline hover:text-yellow-400"
                         >{{ t('dashboard.linkCard.settingsLink') }}</router-link
                     >

@@ -28,6 +28,22 @@ function normalizeExternalApiConfig(value) {
 function normalizeSettingsObject(source = {}) {
     const merged = { ...DEFAULT_SETTINGS, ...source };
     merged.externalApi = normalizeExternalApiConfig(source.externalApi ?? merged.externalApi);
+    // AI 配置：apiKey 不回显。服务端若下发了 Key 或已配置标记，
+    // 前端只保留标记并清空输入值，置空保存表示不修改。
+    const aiOps = { ...DEFAULT_SETTINGS.aiOps, ...(source.aiOps || {}) };
+    aiOps.apiKeyConfigured = Boolean(
+        aiOps.apiKeyConfigured || aiOps.hasApiKey || String(aiOps.apiKey || '').trim()
+    );
+    aiOps.apiKey = '';
+    merged.aiOps = aiOps;
+    merged.telegramAdminChatIds = Array.isArray(source.telegramAdminChatIds)
+        ? source.telegramAdminChatIds
+        : [];
+    merged.telegramOps = { ...DEFAULT_SETTINGS.telegramOps, ...(source.telegramOps || {}) };
+    if (typeof merged.allowPrivateSubscriptionUrls !== 'boolean') {
+        merged.allowPrivateSubscriptionUrls =
+            merged.securityStatus?.allowPrivateSubscriptionUrls === true;
+    }
     return merged;
 }
 
@@ -155,6 +171,12 @@ export function useSettingsLogic() {
 
             // capabilities 是服务端算出来的只读能力描述，不能回写到设置里。
             delete settingsToSave.capabilities;
+            delete settingsToSave.securityStatus;
+            if (settingsToSave.aiOps) {
+                settingsToSave.aiOps = { ...settingsToSave.aiOps };
+                delete settingsToSave.aiOps.apiKeyConfigured;
+                delete settingsToSave.aiOps.hasApiKey;
+            }
             delete settingsToSave.prefixConfig;
             delete settingsToSave.prependSubName;
             delete settingsToSave.nodeTransform;

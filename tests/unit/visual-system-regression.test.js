@@ -9,23 +9,31 @@ const readSource = async (path) =>
 
 describe('MiSub visual system regression', () => {
     it('keeps global UI tokens aligned with the clean dashboard design system', async () => {
-        const css = await readSource('src/assets/main.css');
+        // 重构后 token 收敛到 src/styles/tokens.css + glass.css，main.css 只做
+        // Tailwind 映射；简洁色黑白灰、禁用品牌紫 #7170ff。
+        const css = [
+            await readSource('src/styles/tokens.css'),
+            await readSource('src/styles/glass.css'),
+            await readSource('src/assets/main.css'),
+        ].join('\n');
 
-        expect(css).toContain('--bg-page-dark: #08090a');
-        expect(css).toContain('--surface-panel-dark: #0f1011');
-        expect(css).toContain('--surface-card-dark: rgba(255, 255, 255, 0.035)');
-        expect(css).toContain('--text-primary-dark: #f7f8f8');
-        expect(css).toContain('--text-secondary-dark: #d0d6e0');
-        expect(css).toContain('--text-muted-dark: #8a8f98');
-        expect(css).toContain('--border-subtle-dark: rgba(255, 255, 255, 0.08)');
-        expect(css).toContain('--focus-ring: 0 0 0 3px rgba(113, 112, 255, 0.28)');
-        expect(css).toContain('--misub-radius-sm: 0.375rem');
-        expect(css).toContain('--misub-radius-md: 0.5rem');
-        expect(css).toContain('--misub-radius-lg: 0.75rem');
-        expect(css).toContain('font-family: var(--font-body)');
-        expect(css).toContain('font-feature-settings: "cv01", "ss03"');
+        expect(css).toContain('--bg-page: #101014');
+        expect(css).toContain('--surface-1: #1b1b21');
+        expect(css).toContain('--text-1: #f2f2f4');
+        expect(css).toContain('--text-2: #c6c6cf');
+        expect(css).toContain('--text-3: #93939f');
+        expect(css).toContain('--border-subtle: rgba(255, 255, 255, 0.09)');
+        expect(css).toContain('--accent: #4e6072');
+        expect(css).toContain('--focus-ring: 0 0 0 2px var(--bg-page), 0 0 0 4px var(--focus-ring-color)');
+        expect(css).toContain('--radius-sm: 12px');
+        expect(css).toContain('--radius-md: 16px');
+        expect(css).toContain('--radius-lg: 20px');
+        expect(css).toContain('--radius-pill: 999px');
+        expect(css).toContain('font-family: var(--font-sans)');
         expect(css).toContain('scroll-behavior: auto');
         expect(css).not.toMatch(/html\s*\{[^}]*scroll-behavior:\s*smooth/s);
+        expect(css).not.toContain('#7170ff');
+        expect(css).not.toContain('rgba(113, 112, 255');
         expect(css).not.toContain('COSMIC GLASS DESIGN SYSTEM');
         expect(css).not.toContain('Premium, Deep, and Fluid');
     });

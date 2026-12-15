@@ -27,6 +27,21 @@ import { clearAllNodeCaches } from '../../services/node-cache-service.js';
 import { createJsonResponse, escapeHtml, JSON_BODY_LIMITS, readJsonWithLimit } from '../utils.js';
 import { KV_KEY_SUBS, KV_KEY_PROFILES, KV_KEY_SETTINGS } from '../config.js';
 import { extractValidNodes } from '../utils/node-parser.js';
+import { timingSafeEqualSync } from '../security/crypto-utils.js';
+import {
+    resolveTelegramOpsConfig,
+    isAdminOperator,
+    parseOpsCommand,
+    handleOpsCommand,
+    handleAiOpsMessage,
+    requestWriteTool,
+    executeWriteTool,
+    consumePendingAction,
+    cancelPendingAction,
+    classifyAddInput,
+    buildOpsHelpText,
+    recordOpsAudit,
+} from '../telegram-ops.js';
 
 // ==================== 存储与配置 ====================
 
@@ -112,9 +127,15 @@ async function getTelegramPushConfig(env, cache = null) {
 
     return {
         enabled: config.enabled ?? true,
-        bot_token: config.bot_token || env.TELEGRAM_PUSH_BOT_TOKEN,
+        // 通知与运维共用同一 Bot：未单独配置推送 token 时回落通知 BotToken
+        bot_token:
+            config.bot_token ||
+            settings.BotToken ||
+            env.TELEGRAM_PUSH_BOT_TOKEN ||
+            env.TELEGRAM_BOT_TOKEN,
         webhook_secret: config.webhook_secret || env.TELEGRAM_PUSH_WEBHOOK_SECRET,
         allowed_user_ids: allowedUserIds.map((id) => id?.toString().trim()).filter(Boolean),
+        admin_chat_ids: resolveTelegramOpsConfig(settings, env).adminChatIds,
         allow_all_users: config.allow_all_users === true,
         rate_limit: config.rate_limit || {
             max_per_minute: 1000,
@@ -750,7 +771,8 @@ async function answerCallbackQuery(callbackQueryId, text, env, showAlert = false
  */
 function verifyTelegramRequest(request, config) {
     const secretToken = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
-    return secretToken === config.webhook_secret;
+    if (!secretToken || !config.webhook_secret) return false;
+    return timingSafeEqualSync(secretToken, config.webhook_secret);
 }
 
 function getUserBindingKey(userId) {
@@ -795,6 +817,10 @@ function checkUserPermission(userId, config) {
     }
 
     if (config.allow_all_users) {
+        return { allowed: true };
+    }
+
+    if ((config.admin_chat_ids || []).includes(userId.toString())) {
         return { allowed: true };
     }
 
@@ -914,7 +940,8 @@ async function handleStartCommand(chatId, env) {
  */
 async function handleHelpCommand(chatId, env) {
     const message =
-        '📖 <b>MiSub Bot 命令帮助</b>\n\n' +
+        buildOpsHelpText(false) +
+        '\n\n📖 <b>MiSub Bot 命令帮助</b>\n\n' +
         '<b>📤 添加节点</b>\n' +
         '直接发送节点链接（支持批量）\n\n' +
         '<b>📋 查看</b>\n' +
@@ -3539,12 +3566,202 @@ async function handleCallbackQuery(callbackQuery, env, request, requestCache = n
     return createJsonResponse({ ok: true });
 }
 
+// ==================== 运维层路由（telegram-ops） ====================
+
+const LEGACY_WRITE_COMMANDS = new Set([
+    '/delete',
+    '/del',
+    '/rm',
+    '/enable',
+    '/on',
+    '/disable',
+    '/off',
+    '/rename',
+    '/import',
+    '/sort',
+    '/dup',
+    '/dedup',
+    '/bind',
+    '/unbind',
+    '/grename',
+]);
+
+const LEGACY_WRITE_CALLBACK_PREFIXES = [
+    'gmcl_',
+    'gmrm_',
+    'do_delete_',
+    'toggle_',
+    'link_',
+    'unlink_',
+    'bind_profile_',
+];
+const LEGACY_WRITE_CALLBACKS = new Set([
+    'cmd_enable_all',
+    'cmd_disable_all',
+    'cmd_dup_clean',
+    'do_delete_all',
+    'unbind_profile',
+]);
+
+function isLegacyWriteCallback(data) {
+    return (
+        LEGACY_WRITE_CALLBACKS.has(data) ||
+        LEGACY_WRITE_CALLBACK_PREFIXES.some((prefix) => data.startsWith(prefix))
+    );
+}
+
+/** 组装 telegram-ops 的 ctx：数据走本请求缓存，写回与清缓存复用旧链路。 */
+async function buildOpsCtx(env, cache, chatId, userId, request, context = null) {
+    const [settings, adapter] = await Promise.all([
+        getCachedSettings(env, cache),
+        getCachedStorageAdapter(env, cache),
+    ]);
+    await getCachedSubscriptions(env, cache);
+    await getCachedProfiles(env, cache);
+    const ctx = {
+        env,
+        settings,
+        adapter,
+        chatId,
+        userId,
+        allowImport: resolveTelegramOpsConfig(settings, env).ops.allowImport,
+        waitUntil:
+            context && typeof context.waitUntil === 'function'
+                ? context.waitUntil.bind(context)
+                : undefined,
+        persistSubscriptions: () => persistCachedSubscriptions(env, cache),
+        persistProfiles: () => persistCachedProfiles(env, cache),
+        clearCaches: () => clearAllNodeCaches(adapter),
+        executeLegacy: async (tool, args) => {
+            if (tool === 'legacy_command') {
+                await handleCommand(chatId, args.text, userId, env, request, cache);
+            } else if (tool === 'legacy_input') {
+                if (args.fileMessage) {
+                    const config = await getTelegramPushConfig(env, cache);
+                    await handleFileInput(chatId, args.fileMessage, userId, config, env, cache);
+                } else {
+                    await handleNodeInput(chatId, args.text, userId, env, cache);
+                }
+            } else if (tool === 'legacy_callback') {
+                await handleCallbackQuery(
+                    {
+                        id: 'ops-confirmed',
+                        data: args.data,
+                        from: { id: userId },
+                        message: { message_id: args.messageId, chat: { id: chatId } },
+                    },
+                    env,
+                    request,
+                    cache
+                );
+            }
+            return { text: '✅ 已执行。' };
+        },
+    };
+    Object.defineProperty(ctx, 'subscriptions', {
+        get: () => cache.subscriptions,
+        set: (value) => {
+            cache.subscriptions = value;
+        },
+    });
+    Object.defineProperty(ctx, 'profiles', {
+        get: () => cache.profiles,
+        set: (value) => {
+            cache.profiles = value;
+        },
+    });
+    return ctx;
+}
+
+async function sendOpsResult(chatId, result, env, cache) {
+    if (!result?.text) return;
+    await sendTelegramMessage(chatId, result.text, env, {
+        requestCache: cache,
+        ...(result.reply_markup ? { reply_markup: result.reply_markup } : {}),
+    });
+}
+
+/** 确认/取消回调：校验白名单已在入口完成，这里再校验令牌与操作者一致。 */
+async function handleOpsConfirmCallback(
+    callbackQuery,
+    env,
+    request,
+    cache,
+    confirm,
+    context = null
+) {
+    const chatId = callbackQuery.message.chat.id;
+    const messageId = callbackQuery.message.message_id;
+    const userId = callbackQuery.from.id;
+    const token = String(callbackQuery.data || '').slice('ops_c:'.length);
+    const ctx = await buildOpsCtx(env, cache, chatId, userId, request, context);
+    if (!confirm) {
+        const result = await cancelPendingAction(ctx, token);
+        await answerCallbackQuery(
+            callbackQuery.id,
+            result.ok ? '已取消' : result.reason,
+            env,
+            !result.ok
+        );
+        if (result.ok) {
+            await editTelegramMessage(chatId, messageId, '❌ 已取消，未执行任何修改。', env, {
+                requestCache: cache,
+            });
+        }
+        return createJsonResponse({ ok: true });
+    }
+    const consumed = await consumePendingAction(ctx, token);
+    if (!consumed.ok) {
+        await answerCallbackQuery(callbackQuery.id, consumed.reason, env, true);
+        return createJsonResponse({ ok: true });
+    }
+    await answerCallbackQuery(callbackQuery.id, '执行中…', env);
+    try {
+        const result = await executeWriteTool(ctx, consumed.record.action, consumed.record.args);
+        if (result.legacyHandled) {
+            await editTelegramMessage(chatId, messageId, '✅ 已确认并执行。', env, {
+                requestCache: cache,
+            });
+        } else {
+            await editTelegramMessage(chatId, messageId, result.text, env, {
+                requestCache: cache,
+            });
+        }
+        const opsConfig = resolveTelegramOpsConfig(await getCachedSettings(env, cache), env);
+        if (
+            opsConfig.ops.notifyOnChange &&
+            opsConfig.notificationChatId &&
+            String(opsConfig.notificationChatId) !== String(chatId)
+        ) {
+            await sendTelegramMessage(
+                opsConfig.notificationChatId,
+                `🤖 <b>Telegram 运维变更</b>\n${escapeHtml(consumed.record.summary)}`,
+                env,
+                { requestCache: cache }
+            );
+        }
+    } catch (error) {
+        console.error('[Telegram Ops] Confirmed action failed:', error?.message || error);
+        await recordOpsAudit(ctx, `${consumed.record.action}:failed`, 'error', {});
+        await editTelegramMessage(
+            chatId,
+            messageId,
+            '❌ 执行失败，请稍后重试或在网页端操作。',
+            env,
+            {
+                requestCache: cache,
+            }
+        );
+    }
+    return createJsonResponse({ ok: true });
+}
+
 // ==================== 主 Webhook 处理 ====================
 
 /**
  * 主 Webhook 处理函数
  */
-export async function handleTelegramWebhook(request, env) {
+export async function handleTelegramWebhook(request, env, context = null) {
     try {
         const requestCache = createRequestCache();
         // 获取配置
@@ -3554,7 +3771,7 @@ export async function handleTelegramWebhook(request, env) {
             return createJsonResponse({ error: 'Bot disabled' }, 403);
         }
 
-        // 验证请求来源
+        // 验证请求来源（webhook secret 常量时间比较，见 verifyTelegramRequest）
         if (!config.webhook_secret) {
             console.error('[Telegram Push] Missing webhook secret');
             return createJsonResponse({ error: 'Webhook secret required' }, 503);
@@ -3567,52 +3784,166 @@ export async function handleTelegramWebhook(request, env) {
 
         // 解析 Telegram Update
         const update = await readJsonWithLimit(request, JSON_BODY_LIMITS.small);
+        const settings = await getCachedSettings(env, requestCache);
+        const opsConfig = resolveTelegramOpsConfig(settings, env);
+        // 运维总开关关闭：忽略全部回调/消息（推送通知不受影响）
+        if (!opsConfig.ops.enabled) {
+            return createJsonResponse({ ok: true });
+        }
 
         // 处理 Callback Query（按钮回调）
         if (update.callback_query) {
-            const userId = update.callback_query.from.id;
-            const permissionCheck = checkUserPermission(userId, config);
-            if (!permissionCheck.allowed) {
-                await answerCallbackQuery(
-                    update.callback_query.id,
-                    permissionCheck.reason,
-                    env,
-                    true
-                );
+            const callbackQuery = update.callback_query;
+            const chatId = callbackQuery.message?.chat?.id;
+            const userId = callbackQuery.from?.id;
+            // 非管理员白名单：一律忽略不回，webhook 仍 200 防重试风暴
+            if (!isAdminOperator({ chatId, userId }, opsConfig)) {
                 return createJsonResponse({ ok: true });
             }
-            return await handleCallbackQuery(update.callback_query, env, request, requestCache);
+            const data = String(callbackQuery.data || '');
+            if (data.startsWith('ops_c:') || data.startsWith('ops_x:')) {
+                return await handleOpsConfirmCallback(
+                    callbackQuery,
+                    env,
+                    request,
+                    requestCache,
+                    data.startsWith('ops_c:'),
+                    context
+                );
+            }
+            if (isLegacyWriteCallback(data)) {
+                const ctx = await buildOpsCtx(env, requestCache, chatId, userId, request, context);
+                const result = await requestWriteTool(ctx, 'legacy_callback', {
+                    data,
+                    messageId: callbackQuery.message.message_id,
+                    label: data,
+                });
+                await answerCallbackQuery(callbackQuery.id, '', env);
+                await sendOpsResult(chatId, result, env, requestCache);
+                return createJsonResponse({ ok: true });
+            }
+            return await handleCallbackQuery(callbackQuery, env, request, requestCache);
         }
 
         // 处理普通消息
         if (update.message) {
             const message = update.message;
-            const userId = message.from.id;
-            const chatId = message.chat.id;
+            const userId = message.from?.id;
+            const chatId = message.chat?.id;
             const text = message.text;
 
-            // 检查用户权限（文件消息同样需要鉴权）
-            const permissionCheck = checkUserPermission(userId, config);
-            if (!permissionCheck.allowed) {
-                await sendTelegramMessage(chatId, `❌ ${permissionCheck.reason}`, env);
+            // 非管理员白名单：一律忽略不回，webhook 仍 200 防重试风暴
+            if (!isAdminOperator({ chatId, userId }, opsConfig)) {
                 return createJsonResponse({ ok: true });
             }
 
-            // 文件/文档消息：下载内容后走与文本相同的导入流程
+            const ctx = await buildOpsCtx(env, requestCache, chatId, userId, request, context);
+
+            // 文件/文档消息：导入是写操作，先二次确认，确认后走旧导入链路
             if (!text && (message.document || message.photo)) {
-                return await handleFileInput(chatId, message, userId, config, env, requestCache);
+                if (!opsConfig.ops.allowImport) {
+                    await sendTelegramMessage(
+                        chatId,
+                        '⛔ 已在设置中禁用通过机器人导入订阅或节点。',
+                        env,
+                        {
+                            requestCache,
+                        }
+                    );
+                    return createJsonResponse({ ok: true });
+                }
+                const fileMessage = message.document
+                    ? { document: message.document }
+                    : { photo: message.photo };
+                const result = await requestWriteTool(ctx, 'legacy_input', {
+                    hasFile: true,
+                    fileMessage,
+                });
+                await sendOpsResult(chatId, result, env, requestCache);
+                return createJsonResponse({ ok: true });
             }
 
             if (!text) {
                 return createJsonResponse({ ok: true });
             }
 
-            // 处理命令或节点输入
             if (text.startsWith('/')) {
+                if (!opsConfig.ops.allowCommands) {
+                    await sendTelegramMessage(chatId, '⛔ 已在设置中禁用运维指令。', env, {
+                        requestCache,
+                    });
+                    return createJsonResponse({ ok: true });
+                }
+                const opsCommand = parseOpsCommand(text);
+                if (opsCommand?.command === '/add' && !opsConfig.ops.allowImport) {
+                    await sendTelegramMessage(
+                        chatId,
+                        '⛔ 已在设置中禁用通过机器人导入订阅或节点。',
+                        env,
+                        {
+                            requestCache,
+                        }
+                    );
+                    return createJsonResponse({ ok: true });
+                }
+                if (opsCommand) {
+                    const result = await handleOpsCommand(ctx, opsCommand);
+                    await sendOpsResult(chatId, result, env, requestCache);
+                    return createJsonResponse({ ok: true });
+                }
+                const command = text.split(/\s+/)[0].toLowerCase().split('@')[0];
+                if (command === '/import' && !opsConfig.ops.allowImport) {
+                    await sendTelegramMessage(
+                        chatId,
+                        '⛔ 已在设置中禁用通过机器人导入订阅或节点。',
+                        env,
+                        {
+                            requestCache,
+                        }
+                    );
+                    return createJsonResponse({ ok: true });
+                }
+                if (LEGACY_WRITE_COMMANDS.has(command)) {
+                    const result = await requestWriteTool(ctx, 'legacy_command', { text });
+                    await sendOpsResult(chatId, result, env, requestCache);
+                    return createJsonResponse({ ok: true });
+                }
+                await recordOpsAudit(ctx, `legacy:${command}`, 'ok', {});
                 return await handleCommand(chatId, text, userId, env, request, requestCache);
-            } else {
-                return await handleNodeInput(chatId, text, userId, env, requestCache);
             }
+
+            // 非指令消息：纯链接直贴走导入确认；自然语言走 AI 运维（未配置时降级提示）
+            const classified = classifyAddInput(text);
+            const withoutLinks = classified.items.reduce(
+                (rest, item) => rest.replace(item.url, ''),
+                text
+            );
+            const hasNaturalLanguage = /[\u4e00-\u9fa5a-zA-Z]{2,}/.test(withoutLinks);
+            if (classified.items.length > 0 && !hasNaturalLanguage) {
+                if (!opsConfig.ops.allowImport) {
+                    await sendTelegramMessage(
+                        chatId,
+                        '⛔ 已在设置中禁用通过机器人导入订阅或节点。',
+                        env,
+                        {
+                            requestCache,
+                        }
+                    );
+                    return createJsonResponse({ ok: true });
+                }
+                const result = await requestWriteTool(ctx, 'legacy_input', { text });
+                await sendOpsResult(chatId, result, env, requestCache);
+                return createJsonResponse({ ok: true });
+            }
+            if (!opsConfig.ops.allowCommands) {
+                await sendTelegramMessage(chatId, '⛔ 已在设置中禁用运维指令。', env, {
+                    requestCache,
+                });
+                return createJsonResponse({ ok: true });
+            }
+            const result = await handleAiOpsMessage(ctx, text);
+            await sendOpsResult(chatId, result, env, requestCache);
+            return createJsonResponse({ ok: true });
         }
 
         // 忽略其他类型的更新

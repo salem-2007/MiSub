@@ -12,6 +12,10 @@ import {
 } from '../services/node-persistence-service.js';
 import { KV_KEY_SUBS, KV_KEY_SETTINGS, DEFAULT_SETTINGS, SYSTEM_CONSTANTS } from './config.js';
 import { selectCronSubscriptions } from './cron-selection.js';
+import {
+    safeFetchSubscription,
+    readResponseArrayBufferWithLimit,
+} from './security-utils.js';
 // 导入核心通知服务及工具
 import {
     sendTgNotification as sendCoreTg,
@@ -194,28 +198,19 @@ export async function handleCronTrigger(env) {
                 }
                 return { name: sub.name, success: true, traffic: true, nodes: true };
             }
-            const fetchWithTimeout = (url, options) => {
-                const { cf, ...requestInit } = options;
-                const fetchCall = cf
-                    ? fetch(new Request(url, requestInit), { cf })
-                    : fetch(new Request(url, requestInit));
-                return Promise.race([
-                    fetchCall,
-                    new Promise((_, reject) =>
-                        setTimeout(() => reject(new Error('Timeout')), TIMEOUT)
-                    ),
-                ]);
-            };
+            const fetchWithTimeout = (url, options) =>
+                safeFetchSubscription(url, options, {
+                    allowPrivate: settings?.allowPrivateSubscriptionUrls === true,
+                    timeoutMs: TIMEOUT,
+                });
 
             const [trafficResult, nodeCountResult] = await Promise.allSettled([
                 fetchWithTimeout(sub.url, {
                     headers: { 'User-Agent': 'clash-verge/v2.4.3' },
-                    redirect: 'follow',
                     cf: { insecureSkipVerify: true },
                 }),
                 fetchWithTimeout(sub.url, {
                     headers: { 'User-Agent': SYSTEM_CONSTANTS.FETCHER_USER_AGENT },
-                    redirect: 'follow',
                     cf: { insecureSkipVerify: true },
                 }),
             ]);
@@ -241,7 +236,9 @@ export async function handleCronTrigger(env) {
             }
 
             if (nodeCountResult.status === 'fulfilled' && nodeCountResult.value.ok) {
-                const text = await nodeCountResult.value.text();
+                const text = new TextDecoder('utf-8').decode(
+                    await readResponseArrayBufferWithLimit(nodeCountResult.value)
+                );
                 let decoded = '';
                 try {
                     decoded = atob(text.replace(/\s/g, ''));

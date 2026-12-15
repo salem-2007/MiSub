@@ -12,6 +12,7 @@ import {
 } from '../utils.js';
 import { sendTgNotification } from '../notifications.js';
 import { KV_KEY_GUESTBOOK, KV_KEY_SETTINGS, DEFAULT_SETTINGS } from '../config.js';
+import { checkAndRecordRateLimit } from '../security/rate-limit.js';
 
 const GUESTBOOK_INDEX_KEY = `${KV_KEY_GUESTBOOK}_index`;
 const GUESTBOOK_ITEM_PREFIX = `${KV_KEY_GUESTBOOK}:item:`;
@@ -124,18 +125,31 @@ export async function handleGuestbookPost(request, env) {
             return createErrorResponse('留言板功能未启用', 403);
         }
 
+        const rateLimit = await checkAndRecordRateLimit(request, env, {
+            prefix: 'guestbook',
+            limit: 5,
+            windowMs: 10 * 60 * 1000,
+        });
+        if (!rateLimit.allowed) {
+            return createJsonResponse(
+                { success: false, error: '留言过于频繁，请稍后再试' },
+                429,
+                { 'Retry-After': String(rateLimit.retryAfterSeconds) }
+            );
+        }
+
         const body = await readJsonWithLimit(request, JSON_BODY_LIMITS.small);
-        const { nickname, content, type } = body;
+        const { nickname, content, type } = body || {};
 
         // 基础验证
-        if (!content || content.trim().length === 0) {
+        if (typeof content !== 'string' || content.trim().length === 0) {
             return createErrorResponse('留言内容不能为空', 400);
         }
         if (content.length > 500) {
             return createErrorResponse('留言内容过长（最大500字）', 400);
         }
 
-        let finalNickname = nickname ? nickname.trim() : '匿名用户';
+        let finalNickname = typeof nickname === 'string' && nickname.trim() ? nickname.trim() : '匿名用户';
         if (finalNickname.length > 20) {
             finalNickname = finalNickname.substring(0, 20);
         }
@@ -145,7 +159,7 @@ export async function handleGuestbookPost(request, env) {
             id: crypto.randomUUID(),
             nickname: finalNickname,
             content: content.trim(),
-            type: type || 'general', // general, feature, bug
+            type: ['general', 'feature', 'bug'].includes(type) ? type : 'general',
             createdAt: new Date().toISOString(),
             status: 'pending',
             isVisible: !guestbookConfig.requireAudit, // 如果不需要审核，则默认可见

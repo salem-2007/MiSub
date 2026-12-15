@@ -5,10 +5,11 @@ import {
     JSON_BODY_LIMITS,
     readJsonWithLimit,
 } from '../utils.js';
-import { KV_KEY_PROFILES } from '../config.js';
+import { KV_KEY_PROFILES, KV_KEY_SETTINGS, DEFAULT_SETTINGS } from '../config.js';
 import { handleProfileMode } from './profile-handler.js';
 import { handleSingleSubscriptionMode, handleDirectUrlMode } from './single-subscription.js';
 import { resolvePublicProfile } from './profile-resolver.js';
+import { checkAndRecordRateLimit } from '../security/rate-limit.js';
 
 /**
  * 确定请求模式
@@ -38,6 +39,16 @@ export async function handlePublicPreviewRequest(request, env, context = null) {
     }
 
     try {
+        const rateLimit = await checkAndRecordRateLimit(request, env, {
+            prefix: 'public-preview',
+            limit: 20,
+            windowMs: 60 * 1000,
+        });
+        if (!rateLimit.allowed) {
+            return createJsonResponse({ error: 'Too many requests' }, 429, {
+                'Retry-After': String(rateLimit.retryAfterSeconds),
+            });
+        }
         const requestData = await readJsonWithLimit(request, JSON_BODY_LIMITS.normal);
         const { profileId, userAgent = 'MiSub-Public-Preview/1.0' } = requestData;
 
@@ -55,6 +66,13 @@ export async function handlePublicPreviewRequest(request, env, context = null) {
             typeof storageAdapter.getAllProfiles === 'function'
                 ? await storageAdapter.getAllProfiles()
                 : (await storageAdapter.get(KV_KEY_PROFILES)) || [];
+        // 公开页开关关闭时预览同样不返回（旧版不查开关）。
+        const settings =
+            (await storageAdapter.get(KV_KEY_SETTINGS).catch(() => null)) || DEFAULT_SETTINGS;
+        if (settings.enablePublicPage === false) {
+            return createJsonResponse({ error: 'Profile not found or not public' }, 404);
+        }
+
         const profile = resolvePublicProfile(allProfiles, profileId);
 
         if (!profile || !profile.enabled || !profile.isPublic) {
@@ -88,7 +106,8 @@ export async function handlePublicPreviewRequest(request, env, context = null) {
             nodeSource: result?.nodeSource || 'live',
         });
     } catch (e) {
-        return createErrorResponse(`Preview failed: ${e.message}`, e.status || 500);
+        console.error('[API Error /public/preview]', e?.message || e);
+        return createErrorResponse('Preview failed', e.status || 500);
     }
 }
 
@@ -176,11 +195,10 @@ export async function handleSubscriptionNodesRequest(request, env, context = nul
             nodeSource: result?.nodeSource || 'live',
         });
     } catch (e) {
+        console.error('[API Error /subscription_nodes]', e?.message || e);
         return createJsonResponse(
-            {
-                error: `获取节点列表失败: ${e.message}`,
-            },
-            e.status || 500
+            { error: '获取节点列表失败' },
+            e.status && e.status < 500 ? e.status : 500
         );
     }
 }

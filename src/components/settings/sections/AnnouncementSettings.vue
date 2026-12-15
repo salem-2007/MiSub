@@ -59,7 +59,7 @@
     <div class="space-y-6">
         <!-- 头部说明 -->
         <div
-            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-6 space-y-6 border border-gray-100/80 dark:border-white/10 shadow-sm animate-fade-in-down"
+            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-5 space-y-6 border border-gray-100/80 dark:border-white/10 shadow-sm animate-fade-in-down"
         >
             <h3
                 class="text-base font-semibold text-gray-900 dark:text-white flex items-center gap-2"
@@ -102,7 +102,7 @@
         <!-- 内容编辑 -->
         <div
             v-if="announcement.enabled"
-            class="bg-white dark:bg-gray-800 misub-radius-lg p-6 space-y-6 border border-gray-100 dark:border-gray-700 shadow-sm animate-fade-in-down"
+            class="bg-white dark:bg-gray-800 misub-radius-lg p-5 space-y-6 border border-gray-100 dark:border-gray-700 shadow-sm animate-fade-in-down"
         >
             <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <!-- 标题 -->

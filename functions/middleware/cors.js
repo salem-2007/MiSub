@@ -30,7 +30,14 @@ export async function corsMiddleware(request, next, options = {}) {
     } = options;
 
     const origin = request.headers.get('Origin');
-    const allowAll = origins.includes('*');
+    // 严格白名单：带凭据时通配 '*' 一律忽略，绝不反射任意 Origin。
+    // CORS_ORIGINS 请逐个填写确切源（如 https://admin.example.com）。
+    const allowAll = origins.includes('*') && !allowCredentials;
+    if (origins.includes('*') && allowCredentials) {
+        console.warn(
+            '[CORS] CORS_ORIGINS contains "*", which is ignored for credentialed requests. List exact origins instead.'
+        );
+    }
     const isAllowedOrigin = allowAll || (origin && origins.includes(origin));
     const allowOriginValue = allowAll && !allowCredentials ? '*' : isAllowedOrigin ? origin : '';
     const shouldSetVary = Boolean(origin && allowOriginValue && allowOriginValue !== '*');
@@ -126,10 +133,11 @@ export async function csrfOriginMiddleware(request, next, options = {}) {
     }
 
     const requestOrigin = new URL(request.url).origin;
-    const origins =
+    const origins = (
         Array.isArray(options.origins) && options.origins.length
             ? options.origins
-            : [requestOrigin];
+            : [requestOrigin]
+    ).filter((item) => item !== '*');
     const allowed = new Set(origins);
     let sourceOrigin = '';
     try {
@@ -148,16 +156,26 @@ export async function csrfOriginMiddleware(request, next, options = {}) {
 export async function securityHeadersMiddleware(request, next) {
     let response = await next();
 
-    // 设置安全相关的HTTP头部
+    // 设置安全相关的HTTP头部。
+    // CSP 兼容说明：Vue 内联 style 绑定与 Liquid Glass 内联 SVG 滤镜
+    // （backdrop-filter: url(#filter)，同文档片段）需要 style-src 'unsafe-inline'；
+    // 自定义公开页（管理员显式开启 allowScripts/外链样式、iframe 外部页）
+    // 与公告外链图片需要 script-src 'unsafe-inline' 及 img/frame 放行 https。
+    // 在此前提下收紧：object-src 'none'、base-uri/form-action/frame-ancestors 锁定同源。
     const headersToSet = {
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
-        'X-XSS-Protection': '1; mode=block',
         'Referrer-Policy': 'strict-origin-when-cross-origin',
         'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+        'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
+        'X-Permitted-Cross-Domain-Policies': 'none',
         'Content-Security-Policy':
-            "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; frame-src 'self' https: http:; img-src 'self' data: blob: https: http:; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https: http:; worker-src 'self' blob:;",
+            "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; frame-src 'self' https: http:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https: http:; worker-src 'self' blob:; manifest-src 'self';",
     };
+    // HSTS 仅在 https 下下发（http 下发无效且可能锁死本地调试）。
+    if (String(request?.url || '').startsWith('https://')) {
+        headersToSet['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+    }
 
     try {
         Object.entries(headersToSet).forEach(([k, v]) => response.headers.set(k, v));

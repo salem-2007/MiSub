@@ -281,7 +281,8 @@ export async function handleProfileMode(
                 Boolean(sub?.plusAsSpace),
                 sub?.enableNodeCache === true,
                 storageAdapter,
-                sub
+                sub,
+                { allowPrivateSubscriptionUrls: settings?.allowPrivateSubscriptionUrls === true }
             );
         })
     );

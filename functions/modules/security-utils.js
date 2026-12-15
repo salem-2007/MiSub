@@ -133,27 +133,9 @@ export async function safeFetchPublicUrl(inputUrl, init = {}, options = {}) {
     throw error;
 }
 
-export function validatePublicNetworkUrl(value) {
-    let url;
-    try {
-        url = new URL(String(value || '').trim());
-    } catch (_) {
-        return {
-            ok: false,
-            error: 'Invalid or missing URL parameter. Must be a valid HTTP/HTTPS URL.',
-        };
-    }
-
-    if (!ALLOWED_FETCH_PROTOCOLS.has(url.protocol)) {
-        return { ok: false, error: 'Only HTTP/HTTPS URLs are allowed.' };
-    }
-    if (!url.hostname) {
-        return { ok: false, error: 'URL host is required.' };
-    }
-    if (isBlockedHostname(url.hostname)) {
-        return { ok: false, error: 'URL host is not allowed.' };
-    }
-    return { ok: true, url };
+export function validatePublicNetworkUrl(value, options = {}) {
+    // 历史入口：与订阅拉取同一套强校验（内网/元数据拦截，allowPrivate 可放行内网）。
+    return validateSubscriptionUrl(value, options);
 }
 
 export function assertPublicFetchUrl(inputUrl) {
@@ -166,8 +148,8 @@ export function assertPublicFetchUrl(inputUrl) {
     return validation.url;
 }
 
-export function assertPublicNetworkUrl(inputUrl) {
-    const validation = validatePublicNetworkUrl(inputUrl);
+export function assertPublicNetworkUrl(inputUrl, options = {}) {
+    const validation = validatePublicNetworkUrl(inputUrl, options);
     if (!validation.ok) {
         const error = new Error(validation.error);
         error.status = 400;
@@ -322,4 +304,276 @@ function parseEmbeddedIpv4(hextets) {
         ];
     }
     return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* 上游订阅拉取 SSRF 防护（统一出口）                                    */
+/*                                                                    */
+/* Workers 限制说明：运行时没有 DNS 解析 API（无 dns.resolve），       */
+/* 无法在 fetch 前拿到域名解析结果做校验；fetch 本身由 Cloudflare     */
+/* 边缘发起，解析到内网的域名在边缘通常不可达，但不能作为保证。       */
+/* 因此这里尽力而为：协议白名单、IP 字面量全段拦截、内网域名后缀/     */
+/* 单标签主机名拦截、重定向逐跳复检、超时与响应大小上限。             */
+/* 调用方可注入 options.resolveHost 做解析结果校验（测试/自托管时）。  */
+/* ------------------------------------------------------------------ */
+
+export const SUBSCRIPTION_FETCH_LIMITS = {
+    timeoutMs: 15_000,
+    maxRedirects: 5,
+    maxBytes: 20 * 1024 * 1024,
+};
+
+const METADATA_IPV4 = new Set(['169.254.169.254', '169.254.170.2', '100.100.100.200']);
+const METADATA_HOSTNAMES = new Set(['metadata.google.internal', 'metadata.google']);
+
+/**
+ * 主机分类：'metadata'（云元数据，永远拦截）| 'private'（内网/回环/保留，
+ * allowPrivate 时放行）| 'public'。
+ */
+export function classifyHostname(hostname) {
+    const normalized = normalizeHostname(hostname);
+    if (!normalized) return 'private';
+    if (METADATA_HOSTNAMES.has(normalized)) return 'metadata';
+    if (METADATA_IPV4.has(normalized)) return 'metadata';
+    if (normalized === 'fd00:ec2::254') return 'metadata';
+
+    if (normalized === 'localhost' || normalized.endsWith('.localhost')) return 'private';
+    if (normalized.endsWith('.local') || normalized.endsWith('.internal')) return 'private';
+    if (normalized.endsWith('.home.arpa') || normalized.endsWith('.lan')) return 'private';
+
+    const ipv4 = parseIpv4(normalized);
+    if (ipv4) return isBlockedIpv4(ipv4) ? 'private' : 'public';
+    if (normalized.includes(':')) return isBlockedIpv6(normalized) ? 'private' : 'public';
+
+    // 单标签主机名（如 nas、router）只可能解析到内网。
+    if (!normalized.includes('.')) return 'private';
+    return 'public';
+}
+
+/**
+ * 校验上游订阅 URL。
+ * options.allowPrivate：settings.allowPrivateSubscriptionUrls，默认 false；
+ * true 时放行内网地址，但云元数据地址仍拦截。
+ */
+export function validateSubscriptionUrl(value, options = {}) {
+    let url;
+    try {
+        url = new URL(String(value || '').trim());
+    } catch (_) {
+        return {
+            ok: false,
+            error: 'Invalid or missing URL parameter. Must be a valid HTTP/HTTPS URL.',
+        };
+    }
+    if (!ALLOWED_FETCH_PROTOCOLS.has(url.protocol)) {
+        return { ok: false, error: 'Only HTTP/HTTPS URLs are allowed.' };
+    }
+    if (!url.hostname) {
+        return { ok: false, error: 'URL host is required.' };
+    }
+    const classification = classifyHostname(url.hostname);
+    if (classification === 'metadata') {
+        return { ok: false, error: 'URL host is not allowed.' };
+    }
+    if (classification === 'private' && options.allowPrivate !== true) {
+        return { ok: false, error: 'URL host is not allowed.' };
+    }
+    return { ok: true, url };
+}
+
+export function assertSubscriptionUrl(inputUrl, options = {}) {
+    const validation = validateSubscriptionUrl(inputUrl, options);
+    if (!validation.ok) {
+        const error = new Error(validation.error);
+        error.status = 400;
+        error.code = 'SSRF_BLOCKED';
+        throw error;
+    }
+    return validation.url;
+}
+
+/**
+ * 带上限读取响应体，超过 maxBytes 抛错（防上游返回超大响应打爆内存）。
+ * 返回 ArrayBuffer。
+ */
+export async function readResponseArrayBufferWithLimit(
+    response,
+    maxBytes = SUBSCRIPTION_FETCH_LIMITS.maxBytes
+) {
+    const contentLength = Number(response?.headers?.get?.('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        const error = new Error('Response content too large');
+        error.status = 413;
+        error.code = 'RESPONSE_TOO_LARGE';
+        throw error;
+    }
+    if (!response?.body || typeof response.body.getReader !== 'function') {
+        const buffer = await response.arrayBuffer();
+        if (buffer.byteLength > maxBytes) {
+            const error = new Error('Response content too large');
+            error.status = 413;
+            error.code = 'RESPONSE_TOO_LARGE';
+            throw error;
+        }
+        return buffer;
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+            try {
+                await reader.cancel();
+            } catch (_) {
+                /* 忽略 */
+            }
+            const error = new Error('Response content too large');
+            error.status = 413;
+            error.code = 'RESPONSE_TOO_LARGE';
+            throw error;
+        }
+        chunks.push(value);
+    }
+    const buffer = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        buffer.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return buffer.buffer;
+}
+
+function mergeAbortSignals(signals) {
+    const active = signals.filter(Boolean);
+    if (active.length === 0) return undefined;
+    if (active.length === 1) return active[0];
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+        return AbortSignal.any(active);
+    }
+    const controller = new AbortController();
+    for (const signal of active) {
+        if (signal.aborted) controller.abort(signal.reason);
+        else signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+    }
+    return controller.signal;
+}
+
+/**
+ * 拉取上游订阅的统一出口：SSRF 校验 + 重定向逐跳复检 + 超时 + 大小上限（Content-Length 预检，
+ * 实际读取请配合 readResponseArrayBufferWithLimit）。
+ * options: { allowPrivate, timeoutMs, maxRedirects, maxBytes, resolveHost }
+ */
+export async function safeFetchSubscription(inputUrl, init = {}, options = {}) {
+    const timeoutMs = options.timeoutMs ?? SUBSCRIPTION_FETCH_LIMITS.timeoutMs;
+    const maxRedirects = options.maxRedirects ?? SUBSCRIPTION_FETCH_LIMITS.maxRedirects;
+    const maxBytes = options.maxBytes ?? SUBSCRIPTION_FETCH_LIMITS.maxBytes;
+
+    let currentUrl = assertSubscriptionUrl(inputUrl, options).toString();
+    let method = String(init.method || 'GET').toUpperCase();
+    let body = init.body;
+    const {
+        cf,
+        signal: callerSignal,
+        redirect: _ignoredRedirect,
+        headers: initHeaders,
+        ...restInit
+    } = init;
+    const headers = new Headers(initHeaders || {});
+
+    for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
+        // 可选的 DNS 结果校验（Workers 无解析 API，默认不注入；见文件头说明）。
+        if (typeof options.resolveHost === 'function') {
+            const hostname = new URL(currentUrl).hostname;
+            if (!isIpLiteral(hostname)) {
+                const addresses = await options.resolveHost(hostname);
+                for (const address of addresses || []) {
+                    const classification = classifyHostname(address);
+                    if (
+                        classification === 'metadata' ||
+                        (classification === 'private' && options.allowPrivate !== true)
+                    ) {
+                        const error = new Error('URL host is not allowed.');
+                        error.status = 400;
+                        error.code = 'SSRF_BLOCKED';
+                        throw error;
+                    }
+                }
+            }
+        }
+
+        const timeoutController = new AbortController();
+        const timeoutId =
+            timeoutMs > 0
+                ? setTimeout(() => timeoutController.abort(), timeoutMs)
+                : null;
+        let response;
+        try {
+            // 保持旧 createTimeoutFetch 的契约：以 Request 对象调用 fetch，
+            // cf 是 Workers 专有选项，只能走 fetch 第二参数，不能进 Request 构造器。
+            const request = new Request(currentUrl, {
+                ...restInit,
+                method,
+                headers,
+                body: method === 'GET' || method === 'HEAD' ? undefined : body,
+                redirect: 'manual',
+                signal: mergeAbortSignals([callerSignal, timeoutController.signal]),
+            });
+            response = cf ? await fetch(request, { cf }) : await fetch(request);
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+        }
+
+        if (!isRedirectStatus(response.status)) {
+            const contentLength = Number(response.headers.get('content-length'));
+            if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+                const error = new Error('Response content too large');
+                error.status = 413;
+                error.code = 'RESPONSE_TOO_LARGE';
+                throw error;
+            }
+            return response;
+        }
+
+        const location = response.headers.get('Location');
+        if (!location) return response;
+        if (redirectCount >= maxRedirects) {
+            const error = new Error('Too many redirects');
+            error.status = 400;
+            throw error;
+        }
+        const nextUrl = new URL(location, currentUrl);
+        // 逐跳复检：重定向到内网/元数据地址同样拦截。
+        const validatedNext = assertSubscriptionUrl(nextUrl.toString(), options);
+        // 跨源重定向不转发凭据头。
+        if (validatedNext.origin !== new URL(currentUrl).origin) {
+            headers.delete('Authorization');
+            headers.delete('Cookie');
+        }
+        currentUrl = validatedNext.toString();
+        if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
+            method = 'GET';
+            body = undefined;
+        }
+        try {
+            await response.body?.cancel();
+        } catch (_) {
+            /* 忽略 */
+        }
+    }
+
+    const error = new Error('Too many redirects');
+    error.status = 400;
+    throw error;
+}
+
+/**
+ * 自由文本日志脱敏：抹掉 URL 查询串与长 token 串，避免上游订阅地址进日志。
+ */
+export function redactLogText(value) {
+    return String(value ?? '')
+        .replace(/https?:\/\/[^\s'"]+/gi, (match) => redactUrl(match))
+        .replace(/\b(token|secret|password|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]');
 }

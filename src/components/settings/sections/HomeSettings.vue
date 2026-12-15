@@ -15,10 +15,10 @@
 </script>
 
 <template>
-    <div v-if="settings" class="space-y-8">
+    <div v-if="settings" class="space-y-6">
         <!-- {{ t('settings.homeHeroTitle') }} -->
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div class="mb-5 flex items-start gap-3">
                 <div

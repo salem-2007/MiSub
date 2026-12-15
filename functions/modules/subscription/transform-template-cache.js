@@ -1,5 +1,5 @@
 import { getCache } from '../../services/node-cache-service.js';
-import { assertPublicNetworkUrl } from '../security-utils.js';
+import { assertPublicNetworkUrl, safeFetchSubscription } from '../security-utils.js';
 
 const TEMPLATE_CACHE_PREFIX = 'transform_template_';
 const DEFAULT_REVALIDATE_INTERVAL_SECONDS = 5 * 60;
@@ -109,11 +109,15 @@ export async function fetchTransformTemplate(storageAdapter, templateUrl, forceR
 
     let response;
     try {
-        response = await fetch(safeTemplateUrl, {
-            headers: forceRefresh
-                ? { 'User-Agent': 'MiSub-Template-Fetch/1.0' }
-                : buildFetchHeaders(cachedTemplate),
-        });
+        response = await safeFetchSubscription(
+            safeTemplateUrl,
+            {
+                headers: forceRefresh
+                    ? { 'User-Agent': 'MiSub-Template-Fetch/1.0' }
+                    : buildFetchHeaders(cachedTemplate),
+            },
+            { timeoutMs: 15_000, maxBytes: 5 * 1024 * 1024 }
+        );
     } catch (error) {
         if (
             cachedTemplate?.nodes &&

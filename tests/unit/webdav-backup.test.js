@@ -164,8 +164,13 @@ describe('WebDAV backup payload and restore', () => {
         const kv = env.MISUB_KV.dump();
 
         expect(result.success).toBe(true);
-        expect(JSON.parse(kv.misub_subscriptions_v1)).toEqual(restorePayload.data.subscriptions);
-        expect(JSON.parse(kv.misub_profiles_v1)).toEqual(restorePayload.data.profiles);
+        // 恢复时条目补 schemaVersion（旧版忽略该字段，回滚安全）。
+        expect(JSON.parse(kv.misub_subscriptions_v1)).toEqual(
+            restorePayload.data.subscriptions.map((item) => ({ ...item, schemaVersion: 1 }))
+        );
+        expect(JSON.parse(kv.misub_profiles_v1)).toEqual(
+            restorePayload.data.profiles.map((item) => ({ ...item, schemaVersion: 1 }))
+        );
         expect(JSON.parse(kv.misub_rule_templates_v1)).toEqual(restorePayload.data.ruleTemplates);
         expect(JSON.parse(kv.worker_settings_v1).FileName).toBe('Before');
         expect(JSON.parse(kv.unrelated_key)).toEqual({ keep: true });

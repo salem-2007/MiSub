@@ -12,7 +12,10 @@ import { StorageFactory, SettingsCache, ensureD1Schema } from '../storage-adapte
 import { fetchWithRetry } from './fetch-utils.js';
 import { buildFetchProxyUrl } from '../utils/fetch-proxy-utils.js';
 import { getProcessedUserAgent } from '../utils/format-utils.js';
-import { assertPublicNetworkUrl } from '../modules/security-utils.js';
+import {
+    assertPublicNetworkUrl,
+    readResponseArrayBufferWithLimit,
+} from '../modules/security-utils.js';
 import { parseNodeList } from '../modules/utils/node-parser.js';
 import { encodeArrayBufferToBase64 } from '../modules/utils/node-cleaner.js';
 import { isSuspiciousNodeCountDrop } from './node-cache-service.js';
@@ -110,7 +113,7 @@ function parseUserInfoHeader(header) {
     return Object.keys(info).length > 0 ? info : null;
 }
 
-async function fetchRawNodesForSubscription(sub = {}) {
+async function fetchRawNodesForSubscription(sub = {}, options = {}) {
     const userAgent =
         (typeof sub.customUserAgent === 'string' && sub.customUserAgent.trim()) ||
         getProcessedUserAgent('MiSub-Node-Persistence/1.0', sub.url);
@@ -121,22 +124,27 @@ async function fetchRawNodesForSubscription(sub = {}) {
     if (sub.fetchProxy && String(sub.fetchProxy).trim()) {
         requestUrl = buildFetchProxyUrl(sub.fetchProxy, requestUrl, userAgent);
     }
-    requestUrl = assertPublicNetworkUrl(requestUrl).toString();
+    requestUrl = assertPublicNetworkUrl(requestUrl, {
+        allowPrivate: options.allowPrivateSubscriptionUrls === true,
+    }).toString();
 
     const response = await fetchWithRetry(
         requestUrl,
         {
             headers: { 'User-Agent': userAgent },
-            redirect: 'follow',
             signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
         },
-        { maxRetries: 1 }
+        {
+            maxRetries: 1,
+            allowPrivateSubscriptionUrls: options.allowPrivateSubscriptionUrls === true,
+            timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
+        }
     );
     if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
     }
 
-    const buffer = await response.arrayBuffer();
+    const buffer = await readResponseArrayBufferWithLimit(response);
     let text = new TextDecoder('utf-8').decode(buffer);
     let parsed = parseNodeList(text, { plusAsSpace: Boolean(sub.plusAsSpace) });
     if (parsed.length === 0) {
@@ -237,7 +245,11 @@ export async function refreshSubscriptionSnapshot(env, sub = {}, { reason = 'acc
         const previousCount = Number(existing?.node_count) || 0;
 
         try {
-            const { nodes: rawNodes, userInfo } = await fetchRawNodesForSubscription(sub);
+            const refreshSettings = (await SettingsCache.get(env).catch(() => null)) || {};
+            const { nodes: rawNodes, userInfo } = await fetchRawNodesForSubscription(sub, {
+                allowPrivateSubscriptionUrls:
+                    refreshSettings.allowPrivateSubscriptionUrls === true,
+            });
 
             // 机场订阅是唯一数据来源入口：入库前先按该订阅的设置做算子链 + include/exclude，
             // 库里存的就是用户设置后的结果，而不是原始垃圾节点。

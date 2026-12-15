@@ -3,12 +3,8 @@ import { isChunkLoadError, shouldReloadForChunkError } from '../utils/chunk-relo
 import { t } from '../i18n/index.js';
 
 /**
- * 解析路由页标题。
- *
- * 路由表是**模块级常量**，只会在应用启动时求值一次，所以那里不能直接写
- * `t('...')` —— 否则切换语言后标题永远是启动时的那个。约定：
- * - 需要翻译的页面放 `meta.titleKey`（i18n key）
- * - 品牌名等无需翻译的放 `meta.title`（字面量）
+ * 路由页标题解析。路由表是模块级常量，不能直接写 t()，
+ * 约定 meta.titleKey（i18n key）或 meta.title（字面量）。
  */
 export function translateRouteTitle(route, t) {
     const key = route?.meta?.titleKey;
@@ -16,14 +12,13 @@ export function translateRouteTitle(route, t) {
     return route?.meta?.title ? String(route.meta.title) : '';
 }
 
-// Lazy load views for better performance
-const DashboardView = () => import('../views/DashboardView.vue');
-const SubscriptionGroupsView = () => import('../views/SubscriptionGroupsView.vue');
-const ManualNodesView = () => import('../views/ManualNodesView.vue');
+const OverviewView = () => import('../views/OverviewView.vue');
+const SourcesView = () => import('../views/SourcesView.vue');
 const MySubscriptionsView = () => import('../views/MySubscriptionsView.vue');
+const RulesView = () => import('../views/RulesView.vue');
+const DataView = () => import('../views/DataView.vue');
 const SettingsView = () => import('../views/SettingsView.vue');
-
-const HomeView = () => import('../views/HomeView.vue'); // [NEW] Wrapper View
+const HomeView = () => import('../views/HomeView.vue');
 
 let authContextResolver = () => ({ state: 'loading', loginPath: '/login' });
 
@@ -31,12 +26,14 @@ export function configureAuthGuard(resolver) {
     authContextResolver = typeof resolver === 'function' ? resolver : authContextResolver;
 }
 
+const SETTINGS_SECTION_IDS = 'basic|security|transform|notify|cron|public|ai|advanced';
+
 const routes = [
     {
-        path: '/', // Root path is HomeView (Smart Wrapper)
+        path: '/',
         name: 'Home',
         component: HomeView,
-        meta: { titleKey: 'pageTitles.home', isPublic: true }, // Publicly accessible, view handles content
+        meta: { titleKey: 'pageTitles.home', isPublic: true },
     },
     {
         path: '/explore',
@@ -45,51 +42,69 @@ const routes = [
         meta: { titleKey: 'pageTitles.publicPage', isPublic: true },
     },
     {
-        path: '/dashboard',
-        name: 'Dashboard',
-        component: DashboardView,
-        meta: { titleKey: 'pageTitles.dashboard', requiresAuth: true },
+        path: '/overview',
+        name: 'Overview',
+        component: OverviewView,
+        meta: { titleKey: 'pageTitles.overview', requiresAuth: true },
     },
     {
-        path: '/dashboard/groups',
-        name: 'SubscriptionGroups',
-        component: SubscriptionGroupsView,
-        meta: { titleKey: 'pageTitles.groups', requiresAuth: true },
+        path: '/sources',
+        name: 'Sources',
+        component: SourcesView,
+        meta: { titleKey: 'pageTitles.sources', requiresAuth: true },
     },
     {
-        path: '/dashboard/nodes',
-        name: 'ManualNodes',
-        component: ManualNodesView,
-        meta: { titleKey: 'pageTitles.nodes', requiresAuth: true },
-    },
-    {
-        path: '/dashboard/subscriptions',
-        name: 'MySubscriptions',
+        path: '/profiles',
+        name: 'Profiles',
         component: MySubscriptionsView,
-        meta: { titleKey: 'pageTitles.subscriptions', requiresAuth: true },
+        meta: { titleKey: 'pageTitles.profiles', requiresAuth: true },
     },
     {
-        path: '/dashboard/settings',
+        path: '/rules',
+        name: 'Rules',
+        component: RulesView,
+        meta: { titleKey: 'pageTitles.rules', requiresAuth: true },
+    },
+    {
+        path: '/data',
+        name: 'Data',
+        component: DataView,
+        meta: { titleKey: 'pageTitles.data', requiresAuth: true },
+    },
+    {
+        path: `/settings/:section(${SETTINGS_SECTION_IDS})`,
         name: 'Settings',
         component: SettingsView,
         meta: { titleKey: 'pageTitles.settings', requiresAuth: true },
     },
-    /* 
-    // [REMOVED] Static /login route. 
-    // Handled dynamically by Catch-All route (Entrance.vue) to support Custom Login Path.
     {
-        path: '/login',
-        name: 'Login',
-        component: () => import('../components/modals/Login.vue'),
-        meta: { titleKey: 'pageTitles.login', isPublic: false } 
-    }, 
-    */
+        path: '/settings',
+        redirect: (to) => ({ path: '/settings/basic', query: to.query }),
+    },
+    // 旧地址重定向（保留 query，如 ?focus=mytoken / ?status=error）
+    { path: '/dashboard', redirect: (to) => ({ path: '/overview', query: to.query }) },
     {
-        // Catch-all route for Custom Login Path or 404
+        path: '/dashboard/groups',
+        redirect: (to) => ({ path: '/sources', query: { ...to.query, tab: 'subscriptions' } }),
+    },
+    {
+        path: '/dashboard/nodes',
+        redirect: (to) => ({ path: '/sources', query: { ...to.query, tab: 'nodes' } }),
+    },
+    {
+        path: '/dashboard/subscriptions',
+        redirect: (to) => ({ path: '/profiles', query: to.query }),
+    },
+    {
+        path: '/dashboard/settings',
+        redirect: (to) => ({ path: '/settings/basic', query: to.query }),
+    },
+    {
+        // 自定义登录路径 / 默认 /login / 404 伪装，Entrance 内部分发
         path: '/:pathMatch(.*)*',
         name: 'Entrance',
         component: () => import('../views/Entrance.vue'),
-        meta: { title: 'MiSub', isPublic: true }, // Public, so Entrance.vue can decide what to render
+        meta: { title: 'MiSub', isPublic: true },
     },
 ];
 
@@ -97,34 +112,27 @@ const router = createRouter({
     history: createWebHistory(),
     routes,
     scrollBehavior(to, from, savedPosition) {
-        if (savedPosition) {
-            return savedPosition;
-        } else {
-            return { top: 0 };
-        }
+        if (savedPosition) return savedPosition;
+        if (to.path === from.path) return false;
+        return { top: 0 };
     },
 });
 
-// 自动恢复动态 chunk 加载失败导致的白屏
 router.onError((error) => {
     if (isChunkLoadError(error?.message) && shouldReloadForChunkError()) {
         window.location.reload();
     }
 });
 
-// Navigation guard
 router.beforeEach((to) => {
     if (typeof document !== 'undefined') {
         const title = translateRouteTitle(to, t);
         document.title = title ? `${title} - MISUB` : 'MISUB';
     }
-
     if (!to.meta.requiresAuth) return true;
-
     const context = authContextResolver() || {};
     if (context.state === 'loading') return true;
     if (context.state === 'loggedIn') return true;
-
     return {
         path: context.loginPath || '/login',
         query: { redirect: to.fullPath },

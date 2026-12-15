@@ -3,6 +3,19 @@
  * 包含各种通用的辅助函数
  */
 
+import {
+    SYSTEM_KEYS,
+    getSystemValue,
+    setSystemValue,
+    hasSystemStorage,
+} from './security/system-store.js';
+import {
+    getEnvAdminPassword,
+    getPasswordStatus,
+    setAdminPasswordHash,
+} from './security/password.js';
+import { redactSensitiveObject } from './security-utils.js';
+
 /**
  * 计算数据的简单哈希值，用于检测变更
  * @param {any} data - 要计算哈希的数据
@@ -81,40 +94,6 @@ async function safeKvGet(kv, key) {
 }
 
 /**
- * Read the admin password from KV without converting a storage outage to a missing key.
- * @param {Object} env
- * @returns {Promise<string|null>}
- */
-async function getAdminPasswordFromKv(env) {
-    const kv = getKV(env);
-    if (!kv) return null;
-    try {
-        return await kv.get('SYSTEM_ADMIN_PASSWORD');
-    } catch (error) {
-        if (isStorageUnavailableError(error)) {
-            console.warn(
-                `[Auth Storage] KV get failed for SYSTEM_ADMIN_PASSWORD: ${error.message}`
-            );
-        }
-        throw error;
-    }
-}
-
-async function safeKvPut(kv, key, value) {
-    if (!kv) return false;
-    try {
-        await kv.put(key, value);
-        return true;
-    } catch (error) {
-        if (isStorageUnavailableError(error)) {
-            console.warn(`[Auth Storage] KV put skipped for ${key}: ${error.message}`);
-            return false;
-        }
-        throw error;
-    }
-}
-
-/**
  * 条件性写入KV存储，只在数据真正变更时写入
  * @param {Object} env - Cloudflare环境对象
  * @param {string} key - KV键名
@@ -146,88 +125,94 @@ export async function conditionalKVPut(env, key, newData, oldData = null) {
 
 /**
  * 获取或生成 Cookie 加密密钥
- * 优先顺序：KV → 环境变量 COOKIE_SECRET → 随机生成（无 KV 时仅内存有效）
- * @param {Object} env - 运行时环境对象
- * @returns {Promise<string>} 密钥
+ * 优先顺序：已存密钥（KV 优先、D1 兜底）→ 环境变量 COOKIE_SECRET（采用后回写存储）
+ * → 随机生成并尽力持久化。纯 D1 部署落 D1 settings 表 SYSTEM_COOKIE_SECRET。
+ * 无任何存储且无环境变量时为临时密钥（重启后会话失效）。
  */
 export async function getCookieSecret(env) {
-    const kv = getKV(env);
+    const stored = await getSystemValue(env, SYSTEM_KEYS.COOKIE_SECRET);
+    if (stored) return stored;
+
     const runtimeCookieSecret = getRuntimeEnvValue(env, 'COOKIE_SECRET');
-
-    if (kv) {
-        // 1. 尝试从 KV 读取
-        const kvSecret = await safeKvGet(kv, 'SYSTEM_COOKIE_SECRET');
-        if (kvSecret) return kvSecret;
-
-        // 2. 有环境变量则优先回退到环境变量，并尽力写回 KV
-        if (runtimeCookieSecret) {
-            await safeKvPut(kv, 'SYSTEM_COOKIE_SECRET', runtimeCookieSecret);
-            return runtimeCookieSecret;
+    if (runtimeCookieSecret) {
+        if (hasSystemStorage(env)) {
+            await setSystemValue(env, SYSTEM_KEYS.COOKIE_SECRET, runtimeCookieSecret).catch(
+                () => false
+            );
         }
-
-        // 3. 生成新密钥并尽力持久化到 KV；若 KV 暂不可用则退化为本次运行临时密钥
-        const newSecret = crypto.randomUUID();
-        await safeKvPut(kv, 'SYSTEM_COOKIE_SECRET', newSecret);
-        return newSecret;
+        return runtimeCookieSecret;
     }
 
-    // 无 KV：直接使用环境变量，无则生成临时密钥（重启后失效）
-    if (runtimeCookieSecret) return runtimeCookieSecret;
-    return crypto.randomUUID();
+    const newSecret = crypto.randomUUID();
+    if (hasSystemStorage(env)) {
+        await setSystemValue(env, SYSTEM_KEYS.COOKIE_SECRET, newSecret).catch(() => false);
+    }
+    return newSecret;
 }
 
 /**
- * 获取管理员密码
- * 优先顺序：环境变量 ADMIN_PASSWORD → KV → 默认值 'admin'
- * @param {Object} env - 运行时环境对象
- * @returns {Promise<string>} 密码
+ * 获取管理员密码（兼容旧调用方）。
+ * 注意：密码已哈希存储时无法还原明文，返回空字符串；新代码请用
+ * security/password.js 的 verifyAdminPassword / getPasswordStatus。
+ * 优先顺序：环境变量 ADMIN_PASSWORD → 旧明文 → 默认值 'admin'。
  */
 export async function getAdminPassword(env) {
-    const runtimeAdminPassword = getRuntimeEnvValue(env, 'ADMIN_PASSWORD');
-    if (runtimeAdminPassword) {
-        return runtimeAdminPassword.trim();
-    }
+    const envPassword = getEnvAdminPassword(env);
+    if (envPassword) return envPassword;
 
-    const kv = getKV(env);
-    if (kv) {
-        const kvPassword = await getAdminPasswordFromKv(env);
-        if (kvPassword) return String(kvPassword).trim();
-        return 'admin';
+    const status = await getPasswordStatus(env);
+    if (status.source === 'hash') return '';
+    if (status.source === 'legacy') {
+        const legacy = await getSystemValue(env, SYSTEM_KEYS.ADMIN_PASSWORD, {
+            failClosedOnKvError: true,
+        });
+        return legacy ? String(legacy).trim() : 'admin';
     }
-
     return 'admin';
 }
 
 /**
  * 获取认证相关调试信息（不返回任何敏感值）
- * @param {Object} env
- * @returns {Promise<Object>}
  */
 export async function getAuthDebugInfo(env) {
     const runtimeAdminPassword = getRuntimeEnvValue(env, 'ADMIN_PASSWORD');
     const runtimeCookieSecret = getRuntimeEnvValue(env, 'COOKIE_SECRET');
     const kv = getKV(env);
 
-    let hasKvAdminPassword = false;
-    let hasKvCookieSecret = false;
+    const [passwordStatus, hasStoredCookieSecret, hasKvAdminPassword, hasKvCookieSecret] =
+        await Promise.all([
+            getPasswordStatus(env).catch(() => ({ source: 'unknown', isDefault: false })),
+            getSystemValue(env, SYSTEM_KEYS.COOKIE_SECRET)
+                .then(Boolean)
+                .catch(() => false),
+            kv
+                ? safeKvGet(kv, SYSTEM_KEYS.ADMIN_PASSWORD)
+                      .then(Boolean)
+                      .catch(() => false)
+                : Promise.resolve(false),
+            kv
+                ? safeKvGet(kv, SYSTEM_KEYS.COOKIE_SECRET)
+                      .then(Boolean)
+                      .catch(() => false)
+                : Promise.resolve(false),
+        ]);
 
-    if (kv) {
-        hasKvAdminPassword = !!(await safeKvGet(kv, 'SYSTEM_ADMIN_PASSWORD'));
-        hasKvCookieSecret = !!(await safeKvGet(kv, 'SYSTEM_COOKIE_SECRET'));
-    }
-
-    let adminPasswordSource = 'default';
-    if (runtimeAdminPassword) {
-        adminPasswordSource = 'env';
-    } else if (hasKvAdminPassword) {
-        adminPasswordSource = 'kv';
-    }
+    // 旧口径 source: env|kv|default；哈希来源映射为 kv 以免旧消费方误判，
+    // 精确来源看 sourceDetail。
+    const adminPasswordSource =
+        passwordStatus.source === 'env'
+            ? 'env'
+            : passwordStatus.source === 'default'
+              ? 'default'
+              : 'kv';
 
     let cookieSecretSource = 'generated';
-    if (runtimeCookieSecret) {
+    if (runtimeCookieSecret && !hasStoredCookieSecret) {
         cookieSecretSource = 'env';
-    } else if (hasKvCookieSecret) {
-        cookieSecretSource = 'kv';
+    } else if (hasStoredCookieSecret) {
+        cookieSecretSource = hasKvCookieSecret ? 'kv' : 'd1';
+    } else if (runtimeCookieSecret) {
+        cookieSecretSource = 'env';
     }
 
     return {
@@ -235,44 +220,37 @@ export async function getAuthDebugInfo(env) {
         hasD1: !!env?.MISUB_DB,
         adminPassword: {
             source: adminPasswordSource,
+            sourceDetail: passwordStatus.source,
             hasRuntime: !!runtimeAdminPassword,
             hasKvValue: hasKvAdminPassword,
-            isDefaultFallback: adminPasswordSource === 'default',
+            isDefaultFallback: passwordStatus.source === 'default',
         },
         cookieSecret: {
             source: cookieSecretSource,
             hasRuntime: !!runtimeCookieSecret,
             hasKvValue: hasKvCookieSecret,
-            mayRegenerateWithoutKv: !kv && !runtimeCookieSecret,
+            mayRegenerateWithoutKv: !hasSystemStorage(env) && !runtimeCookieSecret,
         },
     };
 }
 
 /**
- * 检查是否正在使用默认密码
- * @param {Object} env
- * @returns {Promise<boolean>}
+ * 检查是否正在使用默认密码 admin（含用户主动改成 admin 的明文/环境变量情形）。
  */
 export async function isUsingDefaultPassword(env) {
-    const current = await getAdminPassword(env);
-    return current === 'admin';
+    const status = await getPasswordStatus(env);
+    if (status.isDefault) return true;
+    if (status.source === 'env') return getEnvAdminPassword(env) === 'admin';
+    return false;
 }
 
 /**
- * 设置管理员密码
- * 有 KV 时持久化到 KV；无 KV 时抛出提示
- * @param {Object} env - 运行时环境对象
- * @param {string} newPassword - 新密码
+ * 设置管理员密码（兼容旧调用方）：写 PBKDF2 哈希并清理明文/备份。
+ * 完整改密流程（验旧密码、≥8 位、吊销会话）见 security/password.js
+ * changeAdminPassword + api-handler handleUpdatePassword。
  */
 export async function setAdminPassword(env, newPassword) {
-    if (getRuntimeEnvValue(env, 'ADMIN_PASSWORD')) {
-        throw new Error('当前部署通过环境变量 ADMIN_PASSWORD 设置密码，请在平台控制台修改该变量');
-    }
-    const kv = getKV(env);
-    if (!kv) {
-        throw new Error('当前部署未绑定 KV，请在平台控制台通过环境变量 ADMIN_PASSWORD 修改密码');
-    }
-    await kv.put('SYSTEM_ADMIN_PASSWORD', newPassword);
+    await setAdminPasswordHash(env, newPassword);
 }
 
 export { formatBytes } from '../../src/shared/utils.js';
@@ -488,25 +466,26 @@ export async function safeStorageOperation(operation, fallback = null, context =
  */
 export function log(level, message, data = null) {
     const timestamp = new Date().toISOString();
+    const safeData = data === null ? null : redactSensitiveObject(data);
     const logEntry = {
         timestamp,
         level,
         message,
-        data,
+        data: safeData,
     };
 
     switch (level) {
         case 'info':
-            console.info(`[${timestamp}] ${message}`, data);
+            console.info(`[${timestamp}] ${message}`, safeData);
             break;
         case 'warn':
-            console.warn(`[${timestamp}] ${message}`, data);
+            console.warn(`[${timestamp}] ${message}`, safeData);
             break;
         case 'error':
-            console.error(`[${timestamp}] ${message}`, data);
+            console.error(`[${timestamp}] ${message}`, safeData);
             break;
         default:
-            console.info(`[${timestamp}] ${message}`, data);
+            console.info(`[${timestamp}] ${message}`, safeData);
     }
 
     return logEntry;
@@ -518,7 +497,8 @@ export function log(level, message, data = null) {
  * @returns {Promise<string>} 回调令牌
  */
 export async function getCallbackToken(env) {
-    const secret = env.COOKIE_SECRET || 'default-callback-secret';
+    // 不再回落到硬编码公开密钥：用与会话相同的密钥来源（存储/环境变量/生成）。
+    const secret = await getCookieSecret(env);
     const encoder = new TextEncoder();
     const keyData = encoder.encode(secret);
     const cryptoKey = await crypto.subtle.importKey(
@@ -598,13 +578,22 @@ export function migrateConfigSettings(config) {
  * @returns {Response}
  */
 export function createJsonResponse(data, status = 200, headers = {}) {
-    return new Response(JSON.stringify(data), {
+    const { 'Set-Cookie': setCookie, ...restHeaders } = headers || {};
+    const response = new Response(JSON.stringify(data), {
         status,
         headers: {
             'Content-Type': 'application/json; charset=utf-8',
-            ...headers,
+            ...restHeaders,
         },
     });
+    // Set-Cookie 用 append 写入：多 Cookie 场景语义正确，
+    // 且部分运行时/测试环境会剥离构造参数里的 Set-Cookie。
+    if (setCookie) {
+        for (const cookie of Array.isArray(setCookie) ? setCookie : [setCookie]) {
+            response.headers.append('Set-Cookie', cookie);
+        }
+    }
+    return response;
 }
 
 /**
@@ -706,7 +695,14 @@ export function createErrorResponse(error, status = 500) {
         code = error.code;
         details = error.details;
     } else if (error instanceof Error) {
-        message = error.message;
+        // 5xx 不把内部异常信息（可能含路径/堆栈/上游地址）回给客户端；
+        // 4xx 的 Error 多为入参校验，保留其说明。详情只进服务端日志。
+        if (status >= 500) {
+            console.error('[API Error]', error?.message || error);
+            message = 'Internal Server Error';
+        } else {
+            message = error.message;
+        }
     } else if (typeof error === 'string') {
         message = error;
     }

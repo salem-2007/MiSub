@@ -20,6 +20,7 @@
     const { t } = useI18n();
 
     const passwordForm = ref({
+        currentPassword: '',
         newPassword: '',
         confirmPassword: '',
     });
@@ -67,7 +68,11 @@
             showToast(t('systemSettings.passwordMismatch'), 'error');
             return;
         }
-        if (passwordForm.value.newPassword.length < 6) {
+        if (!passwordForm.value.currentPassword) {
+            showToast(t('shell.core.passwordCurrentRequired'), 'error');
+            return;
+        }
+        if (passwordForm.value.newPassword.length < 8) {
             showToast(t('systemSettings.passwordTooShort'), 'error');
             return;
         }
@@ -77,11 +82,15 @@
             const res = await fetch('/api/settings/password', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password: passwordForm.value.newPassword }),
+                body: JSON.stringify({
+                    currentPassword: passwordForm.value.currentPassword,
+                    newPassword: passwordForm.value.newPassword,
+                }),
             });
             const data = await res.json();
             if (data.success) {
                 showToast(t('systemSettings.passwordUpdated'), 'success');
+                passwordForm.value.currentPassword = '';
                 passwordForm.value.newPassword = '';
                 passwordForm.value.confirmPassword = '';
             } else {
@@ -149,9 +158,9 @@ CREATE INDEX IF NOT EXISTS idx_settings_updated_at ON settings(updated_at);`;
 </script>
 
 <template>
-    <div class="space-y-8">
+    <div class="space-y-6">
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div class="mb-5 flex items-start gap-3">
                 <div
@@ -238,7 +247,7 @@ CREATE INDEX IF NOT EXISTS idx_settings_updated_at ON settings(updated_at);`;
         </div>
 
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div class="mb-5 flex items-start gap-3">
                 <div
@@ -312,7 +321,7 @@ CREATE INDEX IF NOT EXISTS idx_settings_updated_at ON settings(updated_at);`;
         </div>
 
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div class="mb-5 flex items-start gap-3">
                 <div
@@ -359,7 +368,7 @@ CREATE INDEX IF NOT EXISTS idx_settings_updated_at ON settings(updated_at);`;
         </div>
 
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div class="mb-5 flex items-start gap-3">
                 <div
@@ -394,6 +403,14 @@ CREATE INDEX IF NOT EXISTS idx_settings_updated_at ON settings(updated_at);`;
                 class="grid grid-cols-1 md:grid-cols-2 gap-6 bg-white/70 dark:bg-gray-900/50 p-6 misub-radius-lg border border-gray-200/70 dark:border-white/10"
             >
                 <div class="space-y-4">
+                    <div>
+                        <Input
+                            :label="t('shell.core.currentPassword')"
+                            v-model="passwordForm.currentPassword"
+                            type="password"
+                            class="misub-radius-lg"
+                        />
+                    </div>
                     <div>
                         <Input
                             :label="t('systemSettings.newPassword')"
@@ -451,7 +468,7 @@ CREATE INDEX IF NOT EXISTS idx_settings_updated_at ON settings(updated_at);`;
         </div>
 
         <div
-            class="rounded-xl border border-red-200/60 bg-red-50/30 p-6 shadow-sm dark:border-red-900/30 dark:bg-red-900/10"
+            class="rounded-xl border border-red-200/60 bg-red-50/30 p-5 shadow-sm dark:border-red-900/30 dark:bg-red-900/10"
         >
             <div class="mb-5 flex items-start gap-3">
                 <div

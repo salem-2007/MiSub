@@ -24,11 +24,20 @@
 
     const isExploreRoute = computed(() => route.path === '/explore');
 
-    // 如果用户已登录且访问的是首页 /，自动通过逻辑重定向到仪表盘 /dashboard
+    // 如果用户已登录且访问的是首页 /，自动通过逻辑重定向到概览 /overview。
+    // 只尝试一次：目标路由不存在/导航失败时 watchEffect 会因路由状态变化反复
+    // 触发 replace，形成重定向死循环（曾导致测试 worker OOM）。
+    let redirectAttempted = false;
     watchEffect(() => {
-        if (sessionState.value === 'loggedIn' && !isExploreRoute.value) {
+        if (
+            sessionState.value === 'loggedIn' &&
+            !isExploreRoute.value &&
+            route.path === '/' &&
+            !redirectAttempted
+        ) {
+            redirectAttempted = true;
             // 导航被中断/失败时不应冒泡为未处理的 Promise 拒绝（会触发全局错误提示）
-            router.replace('/dashboard').catch(() => {});
+            router.replace('/overview').catch(() => {});
         }
     });
 

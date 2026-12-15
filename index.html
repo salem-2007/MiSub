@@ -1,34 +1,30 @@
 <!doctype html>
 <html lang="zh-CN">
-
-<head>
-  <meta charset="UTF-8" />
-  <!-- favicon 走打包资源：public/logo.png 在伪装开启时会被服务端 404（指纹防护） -->
-  <link rel="icon" type="image/png" href="/src/assets/logo.png" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MiSub</title>
-  <meta property="og:title" content="MiSub" />
-  <meta property="og:description" content="基于 Cloudflare 的订阅转换和管理工具" />
-  <meta property="og:site_name" content="MiSub" />
-  <meta property="og:image" content="https://sub.dmorz.com/logo.png" />
-  <meta name="description" content="基于 Cloudflare 的订阅转换和管理工具" />
-  <meta name="theme-color" content="#f7f8f8" />
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#08090a" />
-  <!-- Google Fonts: Inter & JetBrains Mono -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
-    rel="stylesheet">
-  <meta name="format-detection" content="telephone=no" />
-  <meta name="msapplication-tap-highlight" content="no" />
-
-  <title>MISUB</title>
-</head>
-
-<body>
-  <div id="app"></div>
-  <script type="module" src="/src/main.js"></script>
-</body>
-
+  <head>
+    <meta charset="UTF-8" />
+    <!-- favicon 走打包资源：public/logo.png 在伪装开启时会被服务端 404（指纹防护） -->
+    <link rel="icon" type="image/svg+xml" href="/src/assets/logo.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/src/assets/logo.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>MiSub</title>
+    <meta name="description" content="订阅转换和管理工具" />
+    <meta name="theme-color" content="#f2f2f4" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101014" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta name="msapplication-tap-highlight" content="no" />
+    <!--
+      首屏防闪：按 localStorage theme（system/light/dark）与 misub:bg 预置
+      html.dark / data-bg，与 stores/theme.js 同一规则。
+      注意 CSP：后端收紧 CSP 时需为此内联脚本放行（script-src 'unsafe-inline'
+      或 hash），否则改走外部文件 /theme-init.js 并同步更新此处。
+    -->
+    <script>
+      (function(){try{var t=localStorage.getItem('theme');var d=t==='dark'||((!t||t==='system')&&matchMedia('(prefers-color-scheme: dark)').matches);if(d)document.documentElement.classList.add('dark');var b=localStorage.getItem('misub:bg');if(['mist','stone','slate','plain'].indexOf(b)>-1)document.documentElement.dataset.bg=b;document.documentElement.dataset.bgAnim=localStorage.getItem('misub:bg-anim')==='off'?'off':'on';}catch(e){}})();
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
 </html>

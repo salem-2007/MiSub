@@ -741,7 +741,7 @@
 <style scoped>
     .slide-fade-enter-active,
     .slide-fade-leave-active {
-        transition: all 0.3s ease-out;
+        transition: opacity var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
     }
 
     .slide-fade-enter-from,
@@ -756,7 +756,7 @@
 
     .slide-fade-sm-enter-active,
     .slide-fade-sm-leave-active {
-        transition: all 0.2s ease-out;
+        transition: opacity var(--duration-slow) var(--ease-out), transform var(--duration-slow) var(--ease-out);
     }
 
     .slide-fade-sm-enter-from,

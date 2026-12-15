@@ -166,7 +166,7 @@
     <div class="space-y-6">
         <!-- 头部说明 -->
         <div
-            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-6 space-y-5 border border-gray-100/80 dark:border-white/10 shadow-sm overflow-hidden"
+            class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-5 space-y-5 border border-gray-100/80 dark:border-white/10 shadow-sm overflow-hidden"
         >
             <h3
                 class="text-base font-semibold text-gray-900 dark:text-white flex items-center gap-2"

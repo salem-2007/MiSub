@@ -107,6 +107,18 @@ export async function login(password) {
         const data = await api.post('/api/login', { password });
         return { success: true, data };
     } catch (error) {
+        if (
+            error instanceof APIError &&
+            (error.status === 429 || error.data?.code === 'login_rate_limited')
+        ) {
+            return {
+                success: false,
+                error: error.data?.message || error.data?.error || t('settings.loginFailed'),
+                errorType: 'rate_limited',
+                code: 'login_rate_limited',
+                retryAfterSeconds: Number(error.data?.retryAfterSeconds || 0),
+            };
+        }
         if (error instanceof APIError && error.status === 401) {
             return {
                 success: false,

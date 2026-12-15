@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { reactive } from 'vue';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const route = reactive({ query: {}, path: '/dashboard/settings' });
+const route = reactive({ query: {}, path: '/settings/basic', params: { section: 'basic' } });
 
 vi.mock('vue-router', async () => {
     const actual = await vi.importActual('vue-router');
@@ -25,6 +25,7 @@ vi.mock('../../src/composables/useSettingsLogic.js', () => ({
         showMigrationModal: false,
         hasWhitespace: false,
         isStorageTypeValid: true,
+        restartCountdown: null,
         loadSettings: vi.fn(),
         handleSave: vi.fn(),
         handleMigrationSuccess: vi.fn(),
@@ -44,6 +45,7 @@ function mountView() {
         global: {
             plugins: [createPinia(), createI18n({ initialLocale: 'zh-CN' })],
             stubs: {
+                RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
                 SettingsLayout: {
                     template: '<div><slot name="sidebar" /><slot /><slot name="footer" /></div>',
                 },
@@ -66,14 +68,15 @@ describe('SettingsView 深链 focus (?focus=mytoken / profileToken)', () => {
     beforeEach(() => {
         scrollSpy.mockClear();
         route.query = {};
-        route.path = '/dashboard/settings';
+        route.path = '/settings/basic';
+        route.params = { section: 'basic' };
         setActivePinia(createPinia());
         Element.prototype.scrollIntoView = scrollSpy;
     });
 
     it('defaults to the basic tab when no focus is present', () => {
         const wrapper = mountView();
-        expect(wrapper.vm.activeTab).toBe('basic');
+        expect(wrapper.vm.section).toBe('basic');
         expect(scrollSpy).not.toHaveBeenCalled();
     });
 
@@ -82,7 +85,7 @@ describe('SettingsView 深链 focus (?focus=mytoken / profileToken)', () => {
         const wrapper = mountView();
         await wrapper.vm.$nextTick();
 
-        expect(wrapper.vm.activeTab).toBe('basic');
+        expect(wrapper.vm.section).toBe('basic');
         expect(wrapper.vm.highlightedFocusId).toBe('setting-mytoken');
     });
 
@@ -91,7 +94,7 @@ describe('SettingsView 深链 focus (?focus=mytoken / profileToken)', () => {
         const wrapper = mountView();
         await wrapper.vm.$nextTick();
 
-        expect(wrapper.vm.activeTab).toBe('basic');
+        expect(wrapper.vm.section).toBe('basic');
         expect(wrapper.vm.highlightedFocusId).toBe('setting-profileToken');
     });
 
@@ -100,7 +103,7 @@ describe('SettingsView 深链 focus (?focus=mytoken / profileToken)', () => {
         const wrapper = mountView();
         await wrapper.vm.$nextTick();
 
-        expect(wrapper.vm.activeTab).toBe('basic');
+        expect(wrapper.vm.section).toBe('basic');
         expect(wrapper.vm.highlightedFocusId).toBe('');
     });
 

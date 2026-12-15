@@ -177,10 +177,10 @@
 </script>
 
 <template>
-    <div class="space-y-8">
+    <div class="space-y-6">
         <!-- 默认显示语言 -->
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <SectionHeader
                 :title="t('settings.defaultLanguageTitle')"
@@ -247,7 +247,7 @@
 
         <!-- 订阅基本信息配置 -->
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <SectionHeader
                 :title="t('settings.subscriptionConfigTitle')"
@@ -314,7 +314,7 @@
 
         <!-- 功能开关区域 -->
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
             data-testid="feature-control-card"
         >
             <SectionHeader
@@ -550,7 +550,7 @@
 
         <!-- Web 访问控制 -->
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <SectionHeader
                 :title="t('settings.webAccessTitle')"

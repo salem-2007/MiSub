@@ -1,5 +1,6 @@
 import { parseNodeList } from '../utils/node-parser.js';
 import { fetchWithRetry } from '../../services/fetch-utils.js';
+import { readResponseArrayBufferWithLimit } from '../security-utils.js';
 import { buildFetchProxyUrl } from '../../utils/fetch-proxy-utils.js';
 import {
     readSubscriptionNodeCache,
@@ -38,10 +39,11 @@ export async function fetchSubscriptionNodes(
     plusAsSpace = false,
     enableNodeCache = false,
     storageAdapter = null,
-    subscription = null
+    subscription = null,
+    options = {}
 ) {
     // 自动检测调试 Token
-    const shouldDebug = debug || (url && url.includes('b0b422857bb46aba65da8234c84f38c6'));
+    const shouldDebug = debug === true;
 
     /**
      * 上游拉取失败或无有效节点时，回退到保护性缓存（与订阅输出链路行为一致）。
@@ -103,11 +105,14 @@ export async function fetchSubscriptionNodes(
         }
 
         // 使用统一的 Fetch 工具，复用重试逻辑
-        const response = await fetchWithRetry(requestUrl, {
-            headers: { 'User-Agent': effectiveUserAgent },
-            redirect: 'follow',
-            ...(skipCertVerify ? { cf: { insecureSkipVerify: true } } : {}),
-        });
+        const response = await fetchWithRetry(
+            requestUrl,
+            {
+                headers: { 'User-Agent': effectiveUserAgent },
+                ...(skipCertVerify ? { cf: { insecureSkipVerify: true } } : {}),
+            },
+            { allowPrivateSubscriptionUrls: options.allowPrivateSubscriptionUrls === true }
+        );
 
         if (!response.ok) {
             const upstreamError = `HTTP ${response.status}: ${response.statusText}`;
@@ -122,7 +127,7 @@ export async function fetchSubscriptionNodes(
             };
         }
 
-        const buffer = await response.arrayBuffer();
+        const buffer = await readResponseArrayBufferWithLimit(response);
         let text = new TextDecoder('utf-8').decode(buffer);
 
         let parsedNodes = parseNodeList(text, { plusAsSpace });

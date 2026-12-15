@@ -231,8 +231,14 @@ describe('security hardening', () => {
         expect(setCookie).toContain('Secure;');
 
         const renewedToken = setCookie.split(';')[0].slice('auth_session='.length);
-        const renewedTimestamp = Number(renewedToken.split('.')[0]);
+        // 新令牌格式 {version}.{issuedAt}.{originalIssuedAt}.{hmac}：
+        // 旧格式令牌续期后换新格式，originalIssuedAt 保留最初登录时间。
+        const [version, renewedTimestamp, originalTimestamp] = renewedToken
+            .split('.')
+            .map(Number);
+        expect(version).toBeGreaterThanOrEqual(1);
         expect(renewedTimestamp).toBeGreaterThan(issuedAt);
+        expect(originalTimestamp).toBe(issuedAt);
     });
 
     it('does not renew sessions before the threshold or after expiry', async () => {

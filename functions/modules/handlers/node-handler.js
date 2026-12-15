@@ -3,7 +3,11 @@
  * 处理节点数量统计、批量更新等节点相关API请求
  */
 
-import { StorageFactory } from '../../storage-adapter.js';
+import { StorageFactory, SettingsCache } from '../../storage-adapter.js';
+import {
+    safeFetchSubscription,
+    readResponseArrayBufferWithLimit,
+} from '../security-utils.js';
 import { DEFAULT_SETTINGS, KV_KEY_SETTINGS } from '../config.js';
 import {
     createJsonResponse,
@@ -76,6 +80,15 @@ async function resolveNodePersistenceSettings(env) {
     } catch (error) {
         console.warn('[NodeHandler] Failed to load persistence settings:', error?.message || error);
         return {};
+    }
+}
+
+async function resolveAllowPrivateSubscriptionUrls(env) {
+    try {
+        const settings = (await SettingsCache.get(env)) || {};
+        return settings.allowPrivateSubscriptionUrls === true;
+    } catch (_) {
+        return false;
     }
 }
 
@@ -175,17 +188,25 @@ export async function handleNodeCountRequest(request, env) {
             // 使用统一的User-Agent策略
             const fetchOptions = {
                 headers: { 'User-Agent': processedUserAgent },
-                redirect: 'follow',
             };
             const trafficFetchOptions = {
                 headers: { 'User-Agent': 'clash-verge/v2.4.3' },
-                redirect: 'follow',
             };
 
             // cf 选项需传给 fetch() 而非 Request()：仅在用户显式启用跳过证书验证时传递
             const cfOptions = await resolveNodeCountFetchCfOptions(env);
-            const trafficRequest = fetch(new Request(requestUrl, trafficFetchOptions), cfOptions);
-            const nodeCountRequest = fetch(new Request(requestUrl, fetchOptions), cfOptions);
+            const allowPrivateSubscriptionUrls =
+                await resolveAllowPrivateSubscriptionUrls(env);
+            const trafficRequest = safeFetchSubscription(
+                requestUrl,
+                { ...trafficFetchOptions, ...cfOptions },
+                { allowPrivate: allowPrivateSubscriptionUrls }
+            );
+            const nodeCountRequest = safeFetchSubscription(
+                requestUrl,
+                { ...fetchOptions, ...cfOptions },
+                { allowPrivate: allowPrivateSubscriptionUrls }
+            );
 
             // 使用 Promise.allSettled 替换 Promise.all
             const responses = await Promise.allSettled([trafficRequest, nodeCountRequest]);
@@ -301,7 +322,7 @@ export async function handleNodeCountRequest(request, env) {
             // 2. 处理节点数请求的结果
             if (responses[1].status === 'fulfilled' && responses[1].value.ok) {
                 const nodeCountResponse = responses[1].value;
-                const buffer = await nodeCountResponse.arrayBuffer();
+                const buffer = await readResponseArrayBufferWithLimit(nodeCountResponse);
                 const text = new TextDecoder('utf-8').decode(buffer);
 
                 // 使用与预览功能相同的节点解析逻辑
@@ -685,26 +706,27 @@ export async function handleBatchUpdateNodesRequest(request, env) {
                     );
                 }
 
-                // 使用 Promise.race 实现超时
-                const fetchPromise = fetch(
-                    new Request(requestUrl, {
+                const allowPrivateSubscriptionUrls =
+                    await resolveAllowPrivateSubscriptionUrls(env);
+                const response = await safeFetchSubscription(
+                    requestUrl,
+                    {
                         headers: { 'User-Agent': effectiveUserAgent },
-                        redirect: 'follow',
-                    }),
-                    { cf: { insecureSkipVerify: true } }
+                        cf: { insecureSkipVerify: true },
+                    },
+                    {
+                        allowPrivate: allowPrivateSubscriptionUrls,
+                        timeoutMs: SINGLE_SUB_TIMEOUT,
+                    }
                 );
-
-                const timeoutPromise = new Promise((_, reject) =>
-                    setTimeout(() => reject(new Error('请求超时')), SINGLE_SUB_TIMEOUT)
-                );
-
-                const response = await Promise.race([fetchPromise, timeoutPromise]);
 
                 if (!response.ok) {
                     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
                 }
 
-                const text = await response.text();
+                const text = new TextDecoder('utf-8').decode(
+                    await readResponseArrayBufferWithLimit(response)
+                );
 
                 // 使用与预览功能相同的解码和节点统计逻辑
                 let nodeCount = 0;

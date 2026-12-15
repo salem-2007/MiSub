@@ -104,7 +104,7 @@
 <style scoped>
     .slide-fade-sm-enter-active,
     .slide-fade-sm-leave-active {
-        transition: all 0.2s ease-out;
+        transition: opacity var(--duration-base) var(--ease-out), transform var(--duration-base) var(--ease-out);
     }
     .slide-fade-sm-enter-from,
     .slide-fade-sm-leave-to {

@@ -17,6 +17,11 @@ export const DEFAULT_SUBCONVERTER_BACKEND = 'subapi.cmliussss.net';
 
 // Default settings
 export const DEFAULT_SETTINGS = {
+    // 数据版本（缺失视为 0，读取时懒迁移到当前版本，见 security/settings-schema.js）
+    schemaVersion: 1,
+    // SSRF 内网白名单开关：默认关，拦截内网/回环订阅地址；
+    // 自建内网订阅源确需放行时在设置里打开（云元数据地址始终拦截）。
+    allowPrivateSubscriptionUrls: false,
     FileName: 'MiSub',
     mytoken: 'auto',
     profileToken: 'profiles',
@@ -154,6 +159,22 @@ export const DEFAULT_SETTINGS = {
         lastBackupStatus: null,
         lastBackupMessage: '',
         lastBackupFile: '',
+    },
+    // Telegram 运维管理员白名单（Chat ID 数组）；为空时回落通知 ChatID 与旧 allowed_user_ids
+    telegramAdminChatIds: [],
+    // 机器人运维开关（设置页 Telegram 区块）
+    telegramOps: {
+        enabled: true,
+        allowCommands: true,
+        allowImport: true,
+        notifyOnChange: false,
+    },
+    // AI 运维（自然语言）：apiKey 只存服务端，回前端置空；环境变量 AI_OPS_* 优先
+    aiOps: {
+        enabled: false,
+        baseUrl: '',
+        apiKey: '',
+        model: '',
     },
     externalApi: {
         enabled: false,

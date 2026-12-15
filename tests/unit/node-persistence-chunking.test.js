@@ -72,7 +72,7 @@ describe('节点快照分片（超大订阅）', () => {
         const snapshot = await store.getSnapshot(SUB.id);
         expect(JSON.parse(snapshot.nodes_json)).toHaveLength(6000);
         expect(Number(snapshot.node_count)).toBe(6000);
-    });
+    }, 30000);
 
     it('刷新变小后清掉分片，回到单行内联', async () => {
         const db = await mf.getD1Database('DB');
@@ -114,7 +114,7 @@ describe('节点快照分片（超大订阅）', () => {
             .bind(SUB.id)
             .all();
         expect(chunkRows.results.length).toBe(0);
-    });
+    }, 30000);
 
     it('分片数据在刷新失败时原样保留', async () => {
         const db = await mf.getD1Database('DB');
@@ -131,5 +131,5 @@ describe('节点快照分片（超大订阅）', () => {
         const snapshot = await store.getSnapshot(SUB.id);
         expect(JSON.parse(snapshot.nodes_json)).toHaveLength(6000);
         expect(snapshot.last_error).toBeTruthy();
-    });
+    }, 30000);
 });

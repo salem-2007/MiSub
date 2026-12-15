@@ -108,10 +108,10 @@ export function useProfiles(markDirty) {
         }
     };
 
-    const handleSaveProfile = (profileData) => {
+    const handleSaveProfile = (profileData, options = {}) => {
         if (!profileData || !profileData.name) {
             showToast(t('profiles.nameRequired'), 'error');
-            return;
+            return null;
         }
         if (profileData.customId) {
             profileData.customId = profileData.customId.replace(/[^a-zA-Z0-9-_]/g, '');
@@ -122,23 +122,24 @@ export function useProfiles(markDirty) {
                 )
             ) {
                 showToast(t('profiles.customIdExists', { id: profileData.customId }), 'error');
-                return;
+                return null;
             }
         }
+        let saved = profileData;
         if (isNewProfile.value) {
-            dataStore.addProfile({
-                ...profileData,
-                id: generateProfileId(),
-                linkId: generateProfileId(),
-            });
+            saved = { ...profileData, id: generateProfileId(), linkId: profileData.linkId || generateProfileId() };
+            dataStore.addProfile(saved);
+            isNewProfile.value = false;
         } else {
             const index = profiles.value.findIndex((p) => p.id === profileData.id);
             if (index !== -1) {
                 profiles.value[index] = profileData;
+                saved = profiles.value[index];
             }
         }
         markDirty();
-        showProfileModal.value = false;
+        if (!options.keepOpen) showProfileModal.value = false;
+        return saved;
     };
 
     const handleDeleteProfile = (profileId) => {

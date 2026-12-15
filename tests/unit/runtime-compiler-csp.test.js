@@ -85,7 +85,7 @@ describe('严格 CSP 下的首页渲染（runtime template regression）', () =>
             history: createMemoryHistory(),
             routes: [
                 { path: '/', component: { render: () => null } },
-                { path: '/dashboard', component: { render: () => null } },
+                { path: '/overview', component: { render: () => null } },
             ],
         });
         await router.push('/');

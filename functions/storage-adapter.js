@@ -4,6 +4,8 @@
  * 根据设置自动选择存储类型
  */
 
+import { migrateSettings } from './modules/security/settings-schema.js';
+
 // 存储类型常量
 export const STORAGE_TYPES = {
     KV: 'kv',
@@ -164,6 +166,12 @@ const D1_KNOWN_SETTINGS_KEYS = new Set([
     'misub_guestbook_v1',
     'misub_settings_v1',
     'misub_restore_snapshot_latest',
+    // 系统级 key（纯 D1 部署落 settings 表，见 modules/security/system-store.js）
+    'SYSTEM_ADMIN_PASSWORD',
+    'SYSTEM_ADMIN_PASSWORD_HASH',
+    'SYSTEM_ADMIN_PASSWORD_LEGACY_BACKUP',
+    'SYSTEM_COOKIE_SECRET',
+    'SYSTEM_SESSION_VERSION',
 ]);
 
 const d1SchemaPromises = new WeakMap();
@@ -1072,10 +1080,12 @@ export class SettingsCache {
 
         try {
             let settings = null;
+            let source = null;
             if (env.MISUB_DB) {
                 try {
                     const d1Adapter = new D1StorageAdapter(env.MISUB_DB);
                     settings = await d1Adapter.get(DATA_KEYS.SETTINGS);
+                    if (settings) source = 'd1';
                 } catch (d1Error) {
                     console.warn('[Storage Cache] Failed to read from D1:', d1Error.message);
                 }
@@ -1086,15 +1096,34 @@ export class SettingsCache {
                 try {
                     const raw = await kvNs.get(DATA_KEYS.SETTINGS);
                     settings = raw ? JSON.parse(raw) : null;
+                    if (settings) source = 'kv';
                 } catch (kvError) {
                     console.warn('[Storage Cache] Failed to read from KV:', kvError.message);
                 }
             }
 
             if (settings) {
-                _globalSettingsCache.data = settings;
+                // schemaVersion 懒迁移（幂等）：内存先升级，尽力写回来源存储，
+                // 写回失败不阻断读取，下次保存设置时也会带上新字段。
+                const { settings: migratedSettings, migrated } = migrateSettings(settings);
+                _globalSettingsCache.data = migratedSettings;
                 _globalSettingsCache.timestamp = now;
-                return settings;
+                if (migrated && source) {
+                    const writeBack =
+                        source === 'd1'
+                            ? new D1StorageAdapter(env.MISUB_DB).put(
+                                  DATA_KEYS.SETTINGS,
+                                  migratedSettings
+                              )
+                            : kvNs.put(DATA_KEYS.SETTINGS, JSON.stringify(migratedSettings));
+                    Promise.resolve(writeBack).catch((error) =>
+                        console.warn(
+                            '[Storage Cache] Settings migration write-back failed:',
+                            error?.message || error
+                        )
+                    );
+                }
+                return migratedSettings;
             }
         } catch (error) {
             console.error('[Storage Cache] Failed to read settings:', error);
@@ -1303,6 +1332,30 @@ export class DataMigrator {
                     }
                 } catch (error) {
                     results.errors.push(`前缀 ${prefix} 枚举失败: ${error.message}`);
+                }
+            }
+
+            // 系统 key 补搬（旧版遗漏）：密码明文/哈希/备份、会话密钥、session version。
+            // 原文搬运不经 JSON 解析，避免明文密码被当 JSON 改写。
+            // 迁移后不自动删 KV 旧值，用户确认后再清理（回滚安全）。
+            for (const key of [
+                'SYSTEM_ADMIN_PASSWORD',
+                'SYSTEM_ADMIN_PASSWORD_HASH',
+                'SYSTEM_ADMIN_PASSWORD_LEGACY_BACKUP',
+                'SYSTEM_COOKIE_SECRET',
+                'SYSTEM_SESSION_VERSION',
+            ]) {
+                try {
+                    const raw = await kvNs.get(key);
+                    if (raw === null || raw === undefined || raw === '') {
+                        results.keys[key] = 'empty';
+                        continue;
+                    }
+                    await d1Adapter.put(key, String(raw));
+                    results.keys[key] = 'migrated';
+                } catch (error) {
+                    results.keys[key] = 'failed';
+                    results.errors.push(`${key} 迁移失败: ${error.message}`);
                 }
             }
 

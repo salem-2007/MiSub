@@ -21,7 +21,7 @@
     // 走打包产物（/assets/logo-*.png）而不是 public 下的 /logo.png：
     // 后者在伪装开启时对未鉴权请求会被服务端 404（有意的指纹防护），
     // 登录页与公开页因此长期拿不到图标，控制台还会刷 404。
-    import logoUrl from '../../assets/logo.png';
+    import logoUrl from '../../assets/logo.svg';
 
     // 极端情况下（资源被 CDN 拦截）降级为内联图标，保持视觉完整。
     const logoFailed = ref(false);

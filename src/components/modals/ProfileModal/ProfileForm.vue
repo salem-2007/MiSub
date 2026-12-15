@@ -3,6 +3,7 @@
     import TransformSelector from '../../forms/TransformSelector.vue';
     import Input from '../../ui/Input.vue';
     import Switch from '../../ui/Switch.vue';
+    import GlassIcon from '../../glass/GlassIcon.vue';
     import OperatorChain from '../../features/Operators/OperatorChain.vue';
     import BatchRenamePanel from '../../features/Operators/components/BatchRenamePanel.vue';
     import { getLocalizedTransformAssetByUrl } from '@/constants/transform-assets';
@@ -69,6 +70,12 @@
             type: Boolean,
             default: false,
         },
+        // basic: 仅基本信息；rules: 仅处理规则/高级区；all: 旧整表
+        section: {
+            type: String,
+            default: 'all',
+            validator: (v) => ['all', 'basic', 'rules'].includes(v),
+        },
         uiText: {
             type: Object,
             required: true,
@@ -115,12 +122,12 @@
     ];
 
     const flagOptions = [
-        { key: 'udp', label: t('profileModal.udpForward'), icon: '⚡️' },
-        { key: 'emoji', label: t('profileModal.emojiSwitch'), icon: '🎨' },
-        { key: 'scv', label: t('profileModal.skipCert'), icon: '🛡️' },
-        { key: 'sort', label: t('profileModal.nodeSort'), icon: '🔢' },
-        { key: 'tfo', label: 'TCP Fast Open', icon: '🚀' },
-        { key: 'list', label: t('profileModal.outputList'), icon: '📋' },
+        { key: 'udp', label: t('profileModal.udpForward'), icon: 'refresh' },
+        { key: 'emoji', label: t('profileModal.emojiSwitch'), icon: 'eye' },
+        { key: 'scv', label: t('profileModal.skipCert'), icon: 'shield' },
+        { key: 'sort', label: t('profileModal.nodeSort'), icon: 'rules' },
+        { key: 'tfo', label: 'TCP Fast Open', icon: 'external' },
+        { key: 'list', label: t('profileModal.outputList'), icon: 'fileText' },
     ];
 
     const selectedTransformAsset = ref(null);
@@ -164,7 +171,7 @@
 </script>
 
 <template>
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    <div v-if="section !== 'rules'" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
             <Input
                 id="profile-name"
@@ -217,6 +224,7 @@
 
     <!-- Public Display & Description -->
     <div
+        v-if="section !== 'rules'"
         class="bg-gray-50 dark:bg-gray-800/50 misub-radius-md p-4 border border-gray-100 dark:border-gray-700 mt-4"
     >
         <div class="flex items-center justify-between mb-3">
@@ -257,8 +265,9 @@
     </div>
 
     <!-- Advanced Settings Toggle -->
-    <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6">
+    <div v-if="section !== 'basic'" class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6">
         <button
+            v-if="section !== 'rules'"
             type="button"
             @click="emit('toggle-advanced')"
             class="flex items-center text-sm font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 focus-visible:outline-hidden"
@@ -280,7 +289,7 @@
             </svg>
         </button>
 
-        <div v-show="showAdvanced" class="mt-4 space-y-8 animate-fade-in-down">
+        <div v-show="showAdvanced || section === 'rules'" class="mt-4 space-y-8 animate-fade-in-down">
             <!-- === 区块 A：渲染核心配置 (Core Logic) === -->
             <div class="space-y-4">
                 <div class="flex items-center gap-2 border-l-4 border-indigo-500 pl-3">
@@ -582,7 +591,7 @@
                                 class="flex flex-col gap-1.5 p-2 bg-gray-50 dark:bg-white/5 rounded-lg border border-gray-100 dark:border-white/5"
                             >
                                 <div class="flex items-center gap-1.5">
-                                    <span class="text-xs">{{ flag.icon }}</span>
+                                    <GlassIcon :name="flag.icon" :size="14" />
                                     <span
                                         class="text-[10px] font-bold text-gray-500 dark:text-gray-400 uppercase"
                                         >{{ flag.label }}</span

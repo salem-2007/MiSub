@@ -10,6 +10,10 @@ export const DEFAULT_SETTINGS = {
     mytoken: 'auto',
     profileToken: 'profiles',
     defaultLocale: 'zh-CN',
+    // 背景预设：mist | stone | slate | plain（旧数据缺失时前端用 mist）
+    backgroundPreset: 'mist',
+    // 背景动态动画：慢速低饱和光晕流动；plain 预设与减少动态偏好下自动静止
+    backgroundAnimation: true,
     transformConfigMode: 'builtin',
     transformConfig: '',
     ruleLevel: 'std',
@@ -24,6 +28,13 @@ export const DEFAULT_SETTINGS = {
     enableTrafficNode: false,
     enableFlagEmoji: true,
     enablePublicPage: true,
+    // SSRF 防护：默认禁止拉取内网/本机订阅地址，自建内网源可在安全设置开启白名单
+    allowPrivateSubscriptionUrls: false,
+    // AI 配置（OpenAI 兼容）：apiKey 不回显，置空保存表示不修改
+    aiOps: { enabled: false, baseUrl: '', apiKey: '', model: '' },
+    // TG 机器人运维：管理员 Chat ID 白名单与运维开关（并入通知页 TG 区块）
+    telegramAdminChatIds: [],
+    telegramOps: { enabled: true, allowCommands: true, allowImport: true, notifyOnChange: false },
     storageType: 'kv',
     // D1 节点持久化：开启后订阅组只从 D1 快照读节点，不再实时拉取机场。
     // 只有 storageType === 'd1' 且绑定了 MISUB_DB 时才允许开启。
@@ -157,6 +168,15 @@ export const DEFAULT_SETTINGS = {
     },
     // 自定义公开页
     customDnsOverride: '',
+    // Clash/Mihomo 输出增强（默认关；关闭时旧订阅链接输出不变）
+    clashEnhance: {
+        enabled: false,
+        groups: { enable: [], disable: [] },
+        dnsPreset: '',
+        chainGroups: [],
+        listeners: [],
+        customRules: { prepend: [], append: [] },
+    },
     customPage: {
         enabled: false,
         type: 'html',

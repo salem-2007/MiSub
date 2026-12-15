@@ -120,7 +120,7 @@ overwrite_original_rules=true`;
 
 <template>
     <div
-        class="rounded-xl border border-emerald-100/80 bg-white/90 p-6 shadow-xs dark:border-emerald-900/30 dark:bg-gray-900/70"
+        class="rounded-xl border border-emerald-100/80 bg-white/90 p-5 shadow-xs dark:border-emerald-900/30 dark:bg-gray-900/70"
     >
         <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
@@ -168,7 +168,7 @@ overwrite_original_rules=true`;
 
         <div
             v-if="!hasTemplates"
-            class="mt-5 rounded-xl border border-dashed border-gray-200 p-6 text-center dark:border-gray-700"
+            class="mt-5 rounded-xl border border-dashed border-gray-200 p-5 text-center dark:border-gray-700"
         >
             <p class="text-sm font-medium text-gray-600 dark:text-gray-300">
                 {{ t('settings.ruleTemplatesEmpty') }}

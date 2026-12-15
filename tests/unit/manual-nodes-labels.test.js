@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';
-import { MAIN_NAV_ITEMS } from '../../src/constants/navigation.js';
+import { NAV_GROUPS } from '../../src/router/navigation.js';
+import { messages } from '../../src/i18n/messages.js';
 import NodeActions from '../../src/components/nodes/ManualNodePanel/NodeActions.vue';
 import { createI18n } from '../../src/i18n/index.js';
 
@@ -28,11 +29,14 @@ describe('manual nodes labels', () => {
         });
 
     it('keeps the top navigation label in sync with the panel title', () => {
-        const navItem = MAIN_NAV_ITEMS.find((item) => item.path === '/dashboard/nodes');
+        const navItem = NAV_GROUPS.flatMap((group) => group.items)
+            .flatMap((item) => item.children || [])
+            .find((item) => item.path === '/sources?tab=nodes');
         const wrapper = mountNodeActions();
 
         const panelTitle = wrapper.find('h2').text();
-        expect(navItem?.name).toBe(panelTitle);
+        expect(navItem).toBeTruthy();
+        expect(messages['zh-CN'].shell.sourceNodes).toBe(panelTitle);
     });
 
     it('keeps the mobile toolbar inside the viewport instead of widening the navigation layout', () => {

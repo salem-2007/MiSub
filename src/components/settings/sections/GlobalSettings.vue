@@ -56,10 +56,10 @@
 </script>
 
 <template>
-    <div class="space-y-8">
+    <div class="space-y-6">
         <!-- Announcement & Info Section -->
         <div
-            class="rounded-xl border border-indigo-100 bg-indigo-50/50 p-6 shadow-sm dark:border-indigo-500/10 dark:bg-indigo-900/10"
+            class="rounded-xl border border-indigo-100 bg-indigo-50/50 p-5 shadow-sm dark:border-indigo-500/10 dark:bg-indigo-900/10"
         >
             <SectionHeader
                 :title="t('settings.globalInfoTitle')"
@@ -90,7 +90,7 @@
 
         <!-- Node Prefix Settings -->
         <div
-            class="rounded-xl border border-gray-100 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <SectionHeader
                 :title="t('settings.globalNodeSettingsTitle')"
@@ -228,7 +228,7 @@
 
         <!-- Region Overrides -->
         <div
-            class="rounded-xl border border-gray-100 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div
                 class="flex flex-col items-stretch gap-3 sm:flex-row sm:items-start sm:justify-between"
@@ -307,7 +307,7 @@
 
         <!-- Unified Operator Chain -->
         <div
-            class="rounded-xl border border-gray-100 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div class="flex items-start justify-between gap-3">
                 <SectionHeader

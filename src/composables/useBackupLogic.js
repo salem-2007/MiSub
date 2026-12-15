@@ -77,7 +77,7 @@ export function useBackupLogic() {
                     const confirmed = await confirmAction({ message, variant: 'danger' });
                     if (!confirmed) return;
 
-                    const result = await api.post('/api/backup/restore', { payload: data, scope });
+                    const result = await api.post('/api/backup/restore', { payload: data, scope, overwriteTokens: false });
                     if (!result?.success) {
                         throw new Error(result?.message || t('backup.restoreFailed'));
                     }

@@ -55,9 +55,22 @@ function createState(overrides = {}) {
     return {
         state,
         adapter: {
-            get: vi.fn(async () => state.settings),
-            put: vi.fn(async (_key, value) => {
+            get: vi.fn(async (key) =>
+                key && String(key).startsWith('tg_ops_pending:')
+                    ? (state.pending?.[key] ?? null)
+                    : state.settings
+            ),
+            put: vi.fn(async (key, value) => {
+                if (key && String(key).startsWith('tg_ops_pending:')) {
+                    state.pending = state.pending || {};
+                    state.pending[key] = value;
+                    return true;
+                }
                 state.settings = value;
+                return true;
+            }),
+            delete: vi.fn(async (key) => {
+                if (state.pending) delete state.pending[key];
                 return true;
             }),
             getAllSubscriptions: vi.fn(async () => state.subscriptions),
@@ -83,6 +96,31 @@ function createRequest(update, secret = 'secret-token') {
         },
         body: JSON.stringify(update),
     });
+}
+
+async function clickConfirm(handleTelegramWebhook, chatId, userId) {
+    const bodies = global.fetch.mock.calls.map((call) => JSON.parse(call[1].body));
+    const confirmBody = [...bodies]
+        .reverse()
+        .find((body) =>
+            body.reply_markup?.inline_keyboard
+                ?.flat()
+                .some((b) => b.callback_data?.startsWith('ops_c:'))
+        );
+    const callbackData = confirmBody.reply_markup.inline_keyboard
+        .flat()
+        .find((b) => b.callback_data.startsWith('ops_c:')).callback_data;
+    return handleTelegramWebhook(
+        createRequest({
+            callback_query: {
+                id: `confirm-${chatId}`,
+                data: callbackData,
+                from: { id: userId },
+                message: { message_id: 99, chat: { id: chatId } },
+            },
+        }),
+        { MISUB_KV: null }
+    );
 }
 
 describe('handleTelegramWebhook', () => {
@@ -137,7 +175,7 @@ describe('handleTelegramWebhook', () => {
         }
     });
 
-    it('denies access by default when whitelist is empty', async () => {
+    it('ignores non-whitelisted chats silently when whitelist is empty', async () => {
         const { adapter } = createState({
             settings: {
                 telegram_push_config: {
@@ -165,10 +203,8 @@ describe('handleTelegramWebhook', () => {
         );
 
         expect(response.status).toBe(200);
-        expect(global.fetch).toHaveBeenCalledTimes(1);
-        const body = JSON.parse(global.fetch.mock.calls[0][1].body);
-        expect(body.chat_id).toBe(1001);
-        expect(body.text).toContain('未配置白名单');
+        // 非白名单一律忽略不回，webhook 仍 200 防重试风暴
+        expect(global.fetch).not.toHaveBeenCalled();
     });
 
     it('stores bindings per telegram user and auto-binds imports to the correct profile', async () => {
@@ -184,34 +220,39 @@ describe('handleTelegramWebhook', () => {
                 createRequest({
                     message: {
                         text: '/bind 1',
-                        chat: { id: 2001 },
+                        chat: { id: 1 },
                         from: { id: 1 },
                     },
                 }),
                 { MISUB_KV: null }
             );
+            await clickConfirm(handleTelegramWebhook, 1, 1);
 
             await handleTelegramWebhook(
                 createRequest({
                     message: {
                         text: '/bind 2',
-                        chat: { id: 2002 },
+                        chat: { id: 2 },
                         from: { id: 2 },
                     },
                 }),
                 { MISUB_KV: null }
             );
+            await clickConfirm(handleTelegramWebhook, 2, 2);
 
             await handleTelegramWebhook(
                 createRequest({
                     message: {
                         text: 'ss://YWVzLTI1Ni1nY206cGFzc0BleGFtcGxlLmNvbTo0NDM=#Node-A',
-                        chat: { id: 2001 },
+                        chat: { id: 1 },
                         from: { id: 1 },
                     },
                 }),
                 { MISUB_KV: null }
             );
+            // 直贴节点是写操作，确认前不导入
+            expect(state.subscriptions).toHaveLength(0);
+            await clickConfirm(handleTelegramWebhook, 1, 1);
 
             expect(state.settings.telegram_push_config.user_bindings).toEqual({
                 1: 'profile-1',
@@ -243,7 +284,7 @@ describe('handleTelegramWebhook', () => {
             createRequest({
                 message: {
                     text: '/help',
-                    chat: { id: 3001 },
+                    chat: { id: 1 },
                     from: { id: 1 },
                 },
             }),
@@ -282,7 +323,7 @@ describe('handleTelegramWebhook', () => {
             createRequest({
                 message: {
                     text: '/list',
-                    chat: { id: 4001 },
+                    chat: { id: 1 },
                     from: { id: 1 },
                 },
             }),
@@ -341,7 +382,7 @@ describe('handleTelegramWebhook', () => {
                     id: 'callback-1',
                     data: 'node_action_sub_29',
                     from: { id: 1 },
-                    message: { message_id: 88, chat: { id: 4002 } },
+                    message: { message_id: 88, chat: { id: 1 } },
                 },
             }),
             { MISUB_KV: null }
@@ -356,7 +397,7 @@ describe('handleTelegramWebhook', () => {
         expect(fetchBodies).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({
-                    chat_id: 4002,
+                    chat_id: 1,
                     message_id: 88,
                     text: expect.stringContaining('机场订阅 xhj'),
                     reply_markup: expect.objectContaining({
@@ -369,5 +410,85 @@ describe('handleTelegramWebhook', () => {
                 }),
             ])
         );
+    });
+
+    it('rejects webhook requests with a wrong secret', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const { adapter } = createState();
+        createAdapter.mockReturnValue(adapter);
+        const { handleTelegramWebhook } =
+            await import('../../functions/modules/handlers/telegram-webhook-handler.js');
+        try {
+            const response = await handleTelegramWebhook(
+                createRequest(
+                    { message: { text: '/status', chat: { id: 1 }, from: { id: 1 } } },
+                    'wrong-secret'
+                ),
+                { MISUB_KV: null }
+            );
+            expect(response.status).toBe(401);
+            expect(global.fetch).not.toHaveBeenCalled();
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
+
+    it('ignores ops commands from non-admin chats without replying', async () => {
+        const { adapter } = createState();
+        createAdapter.mockReturnValue(adapter);
+        const { handleTelegramWebhook } =
+            await import('../../functions/modules/handlers/telegram-webhook-handler.js');
+        const response = await handleTelegramWebhook(
+            createRequest({
+                message: { text: '/status', chat: { id: 999 }, from: { id: 999 } },
+            }),
+            { MISUB_KV: null }
+        );
+        expect(response.status).toBe(200);
+        expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('answers /status for admins and gates /add behind confirmation', async () => {
+        const { state, adapter } = createState({
+            subscriptions: [
+                {
+                    id: 'sub-1',
+                    name: '机场A',
+                    url: 'https://airport.example/sub?token=hidden',
+                    enabled: true,
+                    nodeCount: 10,
+                },
+            ],
+        });
+        createAdapter.mockReturnValue(adapter);
+        const { handleTelegramWebhook } =
+            await import('../../functions/modules/handlers/telegram-webhook-handler.js');
+
+        await handleTelegramWebhook(
+            createRequest({ message: { text: '/status', chat: { id: 1 }, from: { id: 1 } } }),
+            { MISUB_KV: null }
+        );
+        let bodies = global.fetch.mock.calls.map((call) => JSON.parse(call[1].body));
+        expect(bodies.at(-1).text).toContain('状态概览');
+        expect(bodies.at(-1).text).not.toContain('token=hidden');
+
+        await handleTelegramWebhook(
+            createRequest({
+                message: {
+                    text: '/add https://new.example/sub?token=abc',
+                    chat: { id: 1 },
+                    from: { id: 1 },
+                },
+            }),
+            { MISUB_KV: null }
+        );
+        expect(state.subscriptions).toHaveLength(1);
+        bodies = global.fetch.mock.calls.map((call) => JSON.parse(call[1].body));
+        expect(bodies.at(-1).text).toContain('请确认操作');
+        expect(bodies.at(-1).text).not.toContain('token=abc');
+
+        await clickConfirm(handleTelegramWebhook, 1, 1);
+        expect(state.subscriptions).toHaveLength(2);
+        expect(state.subscriptions[0].url).toContain('new.example');
     });
 });

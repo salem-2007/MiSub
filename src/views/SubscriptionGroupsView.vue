@@ -78,6 +78,20 @@
         showBulkImportModal.value = true;
     };
 
+    // 命令面板/概览快捷操作深链：?action=add | bulk-import，触发后清掉参数防刷新重开
+    watch(
+        () => route.query.action,
+        (action) => {
+            if (action === 'add') handleAddSubscription();
+            else if (action === 'bulk-import') openBulkImportModal();
+            else return;
+            const query = { ...route.query };
+            delete query.action;
+            router.replace({ path: route.path, query }).catch(() => {});
+        },
+        { immediate: true }
+    );
+
     const handleDeleteSubscriptionWithCleanup = (subId) => {
         deleteSubscription(subId);
         cleanupSubscriptions(subId);

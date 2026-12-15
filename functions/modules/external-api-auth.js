@@ -1,4 +1,5 @@
 import { createExternalError, getExternalApiSettings } from './external-api-utils.js';
+import { timingSafeEqual } from './security/crypto-utils.js';
 
 export async function authenticateExternalApiRequest(request, env, storageAdapter = null) {
     const settings = await getExternalApiSettings(env, storageAdapter);
@@ -20,7 +21,14 @@ export async function authenticateExternalApiRequest(request, env, storageAdapte
 
     const token = match[1].trim();
     const tokens = Array.isArray(settings.tokens) ? settings.tokens : [];
-    const matchedToken = tokens.find((item) => String(item?.token || '') === token);
+    // 常量时间比较且不早退，避免泄露哪个 token 接近。
+    let matchedToken = null;
+    for (const item of tokens) {
+        const candidate = String(item?.token || '');
+        if (candidate && (await timingSafeEqual(candidate, token))) {
+            matchedToken = item;
+        }
+    }
     if (!matchedToken) {
         return {
             ok: false,

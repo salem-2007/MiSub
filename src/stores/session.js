@@ -95,10 +95,19 @@ export const useSessionStore = defineStore('session', () => {
             if (!authenticated) {
                 throw new Error(t('settings.sessionCheckFailed'));
             }
-            // 登录成功后跳转到仪表盘
-            await router.push({ path: '/dashboard' });
+            // 登录成功后回跳 redirect（仅站内路径），否则去概览
+            const redirect = router.currentRoute?.value?.query?.redirect;
+            const target =
+                typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')
+                    ? redirect
+                    : '/overview';
+            await router.push(target);
         } else {
-            throw new Error(result.error || t('settings.loginFailed'));
+            const err = new Error(result.error || t('settings.loginFailed'));
+            err.code = result.code || '';
+            err.retryAfterSeconds = Number(result.retryAfterSeconds || 0);
+            err.errorType = result.errorType || '';
+            throw err;
         }
     }
 

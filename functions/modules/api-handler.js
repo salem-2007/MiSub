@@ -49,6 +49,15 @@ import {
 } from './config.js';
 import { listRuleTemplates } from './rule-template-handler.js';
 import { normalizeProfileAliases, validateProfileAliases } from './profile-alias.js';
+import { changeAdminPassword, getPasswordStatus } from './security/password.js';
+import { bumpSessionVersion } from './security/session.js';
+import { issueSessionCookie } from './auth-middleware.js';
+import {
+    migrateSettings,
+    migrateCollectionItems,
+    getDefaultTokenStatus,
+} from './security/settings-schema.js';
+import { isGithubOAuthConfigured } from './security/github-oauth.js';
 
 const PROFILE_DOWNLOAD_COUNT_PREFIX = 'misub_profile_download_count_';
 
@@ -56,6 +65,30 @@ function normalizeLoginPath(customLoginPath) {
     if (typeof customLoginPath !== 'string') return '/login';
     const normalized = customLoginPath.trim().replace(/^\/+/, '');
     return normalized && normalized !== 'login' ? `/${normalized}` : '/login';
+}
+
+/**
+ * 安全状态标记（供前端强提示）：默认密码、默认 token、内网订阅开关、OAuth 是否启用。
+ * 只回布尔/来源枚举，绝不回 token/密码本身。
+ */
+export async function buildSecurityStatus(env, settings = {}) {
+    const merged = { ...defaultSettings, ...settings };
+    let passwordStatus = { source: 'unknown', isDefault: false };
+    try {
+        passwordStatus = await getPasswordStatus(env);
+    } catch (_) {
+        /* 状态读取失败不阻断主流程 */
+    }
+    const defaultTokens = getDefaultTokenStatus(merged);
+    return {
+        defaultPassword: passwordStatus.isDefault === true,
+        passwordSource: passwordStatus.source,
+        hasLegacyPasswordBackup: passwordStatus.hasLegacyBackup === true,
+        defaultTokens,
+        hasDefaultToken: defaultTokens.hasDefaultToken,
+        allowPrivateSubscriptionUrls: merged.allowPrivateSubscriptionUrls === true,
+        githubOAuthEnabled: isGithubOAuthConfigured(env),
+    };
 }
 
 function normalizeProfile(profile = {}) {
@@ -284,11 +317,13 @@ export async function handleDataRequest(env, context = null) {
                 console.error('[Migration] Failed to persist migrated profile IDs:', err)
             );
         }
+        const migratedSettings = migrateSettings(settings).settings;
         const config = {
             ...defaultSettings,
-            ...settings,
+            ...migratedSettings,
             storageType,
             isDefaultPassword: await isUsingDefaultPassword(env),
+            securityStatus: await buildSecurityStatus(env, migratedSettings),
         };
 
         // D1 节点持久化：订阅列表的 nodeCount/userInfo 以快照为准，
@@ -324,8 +359,8 @@ export async function handleDataRequest(env, context = null) {
             );
         }
         return createJsonResponse({
-            misubs,
-            profiles,
+            misubs: migrateCollectionItems(misubs).items,
+            profiles: migrateCollectionItems(profiles).items,
             ruleTemplates,
             config,
             capabilities: getNodePersistenceCapabilities(env, config),
@@ -434,6 +469,21 @@ export async function handleMisubsSave(request, env) {
             }
 
             // 步骤3: 验证数据类型
+            if (
+                (Array.isArray(misubs) &&
+                    misubs.some(
+                        (item) => !item || typeof item !== 'object' || Array.isArray(item)
+                    )) ||
+                (Array.isArray(profiles) &&
+                    profiles.some(
+                        (item) => !item || typeof item !== 'object' || Array.isArray(item)
+                    ))
+            ) {
+                return createJsonResponse(
+                    { success: false, message: 'misubs 和 profiles 的条目必须是对象' },
+                    400
+                );
+            }
             if (!Array.isArray(misubs) || !Array.isArray(profiles)) {
                 return createJsonResponse(
                     {
@@ -446,7 +496,7 @@ export async function handleMisubsSave(request, env) {
         }
 
         if (Array.isArray(finalProfiles)) {
-            finalProfiles = finalProfiles.map((p, index) => ({
+            finalProfiles = migrateCollectionItems(finalProfiles).items.map((p, index) => ({
                 ...normalizeProfile(p),
                 sortIndex: index,
             }));
@@ -507,7 +557,7 @@ export async function handleMisubsSave(request, env) {
         }
 
         if (Array.isArray(finalMisubs)) {
-            finalMisubs = finalMisubs.map((s, index) => ({
+            finalMisubs = migrateCollectionItems(finalMisubs).items.map((s, index) => ({
                 ...stripTransientSubscriptionFields(s),
                 sortIndex: index,
             }));
@@ -665,6 +715,14 @@ function redactSettingsForResponse(settings = {}) {
         webdavBackup: settings.webdavBackup
             ? { ...settings.webdavBackup, password: '' }
             : settings.webdavBackup,
+        // AI 运维 key 不回显前端；hasApiKey 供设置页显示「已配置」状态
+        aiOps: settings.aiOps
+            ? {
+                  ...settings.aiOps,
+                  apiKey: '',
+                  hasApiKey: Boolean(String(settings.aiOps.apiKey || '').trim()),
+              }
+            : settings.aiOps,
     };
 }
 
@@ -672,9 +730,10 @@ export async function handleSettingsGet(env) {
     try {
         const storageType = await StorageFactory.getStorageType(env);
         const settings = (await SettingsCache.get(env)) || {};
-        const merged = { ...defaultSettings, ...settings };
+        const merged = { ...defaultSettings, ...migrateSettings(settings).settings };
         return createJsonResponse({
             ...redactSettingsForResponse(merged),
+            securityStatus: await buildSecurityStatus(env, merged),
             capabilities: getNodePersistenceCapabilities(env, {
                 ...merged,
                 storageType,
@@ -704,6 +763,34 @@ export async function handleSettingsSave(request, env, context = null) {
         // capabilities 是服务端派生的只读描述，任何客户端都不该把它写进设置。
         if (newSettings && typeof newSettings === 'object') {
             delete newSettings.capabilities;
+            // securityStatus 是服务端派生的只读标记，不能写回 settings。
+            delete newSettings.securityStatus;
+            delete newSettings.isDefaultPassword;
+        }
+
+        // 安全相关字段类型校验（其余字段保持透传兼容，不做白名单以免误伤前端新字段）
+        if (!newSettings || typeof newSettings !== 'object' || Array.isArray(newSettings)) {
+            return createJsonResponse({ success: false, message: '设置数据格式错误' }, 400);
+        }
+        for (const field of ['mytoken', 'profileToken', 'customLoginPath', 'cronSecret']) {
+            if (
+                newSettings[field] !== undefined &&
+                newSettings[field] !== null &&
+                typeof newSettings[field] !== 'string'
+            ) {
+                return createJsonResponse(
+                    { success: false, message: `${field} 必须是字符串` },
+                    400
+                );
+            }
+        }
+        for (const field of ['enablePublicPage', 'allowPrivateSubscriptionUrls']) {
+            if (newSettings[field] !== undefined && typeof newSettings[field] !== 'boolean') {
+                return createJsonResponse(
+                    { success: false, message: `${field} 必须是布尔值` },
+                    400
+                );
+            }
         }
 
         const reservedPathRoots = new Set([
@@ -776,8 +863,62 @@ export async function handleSettingsSave(request, env, context = null) {
             if (rejected) return rejected;
         }
 
+        // Telegram 运维字段校验：白名单必须是 ID 数组，aiOps 字段类型受限
+        if (newSettings.telegramAdminChatIds !== undefined) {
+            const raw = Array.isArray(newSettings.telegramAdminChatIds)
+                ? newSettings.telegramAdminChatIds
+                : String(newSettings.telegramAdminChatIds || '').split(/[,，\s]+/);
+            const ids = [...new Set(raw.map((id) => String(id ?? '').trim()).filter(Boolean))];
+            if (ids.length > 20 || ids.some((id) => !/^-?\d+$/.test(id))) {
+                return createJsonResponse(
+                    {
+                        success: false,
+                        message: 'telegramAdminChatIds 必须是最多 20 个数字 Chat ID',
+                    },
+                    400
+                );
+            }
+            newSettings.telegramAdminChatIds = ids;
+        }
+        if (newSettings.aiOps !== undefined) {
+            if (
+                !newSettings.aiOps ||
+                typeof newSettings.aiOps !== 'object' ||
+                Array.isArray(newSettings.aiOps)
+            ) {
+                return createJsonResponse({ success: false, message: 'aiOps 必须是对象' }, 400);
+            }
+            const { enabled, baseUrl, apiKey, model } = newSettings.aiOps;
+            if (
+                (enabled !== undefined && typeof enabled !== 'boolean') ||
+                (baseUrl !== undefined && typeof baseUrl !== 'string') ||
+                (apiKey !== undefined && typeof apiKey !== 'string') ||
+                (model !== undefined && typeof model !== 'string')
+            ) {
+                return createJsonResponse({ success: false, message: 'aiOps 字段类型不正确' }, 400);
+            }
+            if (baseUrl && !/^https?:\/\//i.test(baseUrl.trim())) {
+                return createJsonResponse(
+                    { success: false, message: 'aiOps.baseUrl 必须是 http(s) 地址' },
+                    400
+                );
+            }
+            // hasApiKey 是服务端派生标记，不落库
+            delete newSettings.aiOps.hasApiKey;
+        }
+
         const storageAdapter = await getStorageAdapter(env);
         const oldSettings = (await storageAdapter.get(KV_KEY_SETTINGS)) || {};
+        // aiOps.apiKey 置空/缺失表示不修改（沿用 webdav 密码模式）
+        if (newSettings.aiOps && oldSettings.aiOps) {
+            const incomingKey = newSettings.aiOps.apiKey;
+            if (incomingKey === '' || incomingKey == null) {
+                newSettings.aiOps = {
+                    ...newSettings.aiOps,
+                    apiKey: oldSettings.aiOps.apiKey || '',
+                };
+            }
+        }
         if (newSettings.webdavBackup && oldSettings.webdavBackup) {
             const incomingPassword = newSettings.webdavBackup.password;
             if (incomingPassword === '' || incomingPassword == null) {
@@ -787,7 +928,13 @@ export async function handleSettingsSave(request, env, context = null) {
                 };
             }
         }
-        const finalSettings = { ...oldSettings, ...newSettings };
+        const finalSettings = migrateSettings({ ...oldSettings, ...newSettings }).settings;
+        delete finalSettings.securityStatus;
+        delete finalSettings.capabilities;
+        delete finalSettings.isDefaultPassword;
+        if (finalSettings.aiOps) delete finalSettings.aiOps.hasApiKey;
+        finalSettings.allowPrivateSubscriptionUrls =
+            finalSettings.allowPrivateSubscriptionUrls === true;
 
         // 节点持久化只能建立在 D1 上；未满足条件时强制关闭，避免 UI 残留脏状态。
         // 注意：这里必须用「本次保存后」的 storageType，否则用户在系统设置里
@@ -852,7 +999,10 @@ export async function handleSettingsSave(request, env, context = null) {
             try {
                 await clearAllNodeCaches(storageAdapter);
             } catch (cacheError) {
-                console.warn('[API] Failed to purge node caches:', cacheError?.message || cacheError);
+                console.warn(
+                    '[API] Failed to purge node caches:',
+                    cacheError?.message || cacheError
+                );
             }
             const backfillContext = { ...(context || {}), env };
             const backfillRun = (async () => {
@@ -954,36 +1104,30 @@ export async function handleSettingsReset(env) {
 
 /**
  * 处理公开订阅组获取API
- * @param {Object} env - Cloudflare环境对象
- * @returns {Promise<Response>} HTTP响应
+ * 安全口径：
+ * - 查 enablePublicPage：关闭时不返回任何分组（旧版不查开关是漏洞）。
+ * - 只返回明确公开字段，绝不返回 profileToken/mytoken/上游地址/备注/密码。
+ * - 公开页需要的订阅链接由服务端拼好下发（links/subscriptionUrl），
+ *   链接本身含 token 是公开分组的既有语义，仅对 isPublic && enabled 分组下发；
+ *   不下发裸 token 字段，前端不要再自己拼链接。
+ * 兼容旧调用 handlePublicProfilesRequest(env)。
  */
-export async function handlePublicProfilesRequest(env) {
+export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
+    const request = maybeEnv ? requestOrEnv : null;
+    const env = maybeEnv || requestOrEnv;
     try {
         const storageAdapter = await getStorageAdapter(env);
         const cachedSettings = await SettingsCache.get(env);
-        const [profiles, settings] = await Promise.all([
+        const [profiles, rawSettings] = await Promise.all([
             typeof storageAdapter.getAllProfiles === 'function'
                 ? storageAdapter.getAllProfiles()
                 : storageAdapter.get(KV_KEY_PROFILES).then((res) => res || []),
             Promise.resolve(cachedSettings || {}).then((res) => res || {}),
         ]);
-
-        const profileToken = settings.profileToken || 'profiles';
+        const settings = { ...defaultSettings, ...migrateSettings(rawSettings).settings };
+        const publicPageEnabled = settings.enablePublicPage !== false;
         const defaultLocale = settings.defaultLocale || 'zh-CN';
 
-        // 获取公告配置（仅当启用时返回）
-        const announcement = settings.announcement?.enabled
-            ? {
-                  enabled: true, // [修复] 必须包含此字段，否则前端 v-if 判断会失败
-                  title: settings.announcement.title || '',
-                  content: settings.announcement.content || '',
-                  type: settings.announcement.type || 'info',
-                  dismissible: settings.announcement.dismissible !== false,
-                  updatedAt: settings.announcement.updatedAt,
-              }
-            : null;
-
-        // Hero Configuration
         const hero = {
             title1: settings.heroTitle1 || '发现',
             title2: settings.heroTitle2 || '优质订阅',
@@ -992,28 +1136,94 @@ export async function handlePublicProfilesRequest(env) {
                 '浏览并获取由管理员分享的精选订阅组合，一键导入到您的客户端。',
         };
 
-        // Guestbook Config (Safe subset)
+        if (!publicPageEnabled) {
+            return createJsonResponse({
+                success: true,
+                data: [],
+                config: {
+                    enablePublicPage: false,
+                    announcement: null,
+                    hero,
+                    guestbook: { enabled: false },
+                    customPage: { enabled: false },
+                    defaultLocale,
+                },
+            });
+        }
+
+        const profileToken = settings.profileToken || 'profiles';
+        let origin = '';
+        try {
+            origin = request?.url ? new URL(request.url).origin : '';
+        } catch (_) {
+            origin = '';
+        }
+        if (!origin) {
+            const configured = String(
+                env?.MISUB_CALLBACK_URL || env?.MISUB_PUBLIC_URL || ''
+            ).trim();
+            if (configured) {
+                try {
+                    origin = new URL(
+                        /^https?:\/\//i.test(configured) ? configured : `https://${configured}`
+                    ).origin;
+                } catch (_) {
+                    origin = '';
+                }
+            }
+        }
+
+        const buildProfileLinks = (profile) => {
+            const identifier = profile.customId || profile.linkId || profile.id;
+            const base = `${origin}/${profileToken}/${encodeURIComponent(identifier)}`;
+            return {
+                subscriptionUrl: base,
+                links: {
+                    default: base,
+                    clash: `${base}?target=clash&builtin=1`,
+                    singbox: `${base}?target=singbox`,
+                    surge: `${base}?target=surge`,
+                    loon: `${base}?target=loon`,
+                    quanx: `${base}?target=quanx`,
+                    egern: `${base}?target=egern`,
+                    base64: `${base}?target=base64`,
+                    v2ray: `${base}?target=base64`,
+                    shadowrocket: base,
+                },
+            };
+        };
+
+        const announcement = settings.announcement?.enabled
+            ? {
+                  enabled: true,
+                  title: settings.announcement.title || '',
+                  content: settings.announcement.content || '',
+                  type: settings.announcement.type || 'info',
+                  dismissible: settings.announcement.dismissible !== false,
+                  updatedAt: settings.announcement.updatedAt,
+              }
+            : null;
+
         const guestbook = {
             enabled: settings.guestbook?.enabled,
             requireAudit: settings.guestbook?.requireAudit,
             allowAnonymous: settings.guestbook?.allowAnonymous,
         };
 
-        // 过滤出公开且启用的订阅组
         const publicProfiles = profiles
             .map(normalizeProfile)
-            .filter((p) => p.isPublic && p.enabled)
-            .map((p) => ({
-                id: p.id,
-                name: p.name,
-                description: p.description || '',
-                customId: p.customId,
-                updatedAt: p.updatedAt,
-                subscriptionCount: (p.subscriptions || []).length,
-                manualNodeCount: (p.manualNodes || []).length,
+            .filter((profile) => profile.isPublic && profile.enabled)
+            .map((profile) => ({
+                id: profile.id,
+                name: profile.name,
+                description: profile.description || '',
+                customId: profile.customId,
+                updatedAt: profile.updatedAt,
+                subscriptionCount: (profile.subscriptions || []).length,
+                manualNodeCount: (profile.manualNodes || []).length,
+                ...buildProfileLinks(profile),
             }));
 
-        // Custom Page Config
         const customPage = {
             enabled: settings.customPage?.enabled || false,
             type: settings.customPage?.type || 'html',
@@ -1025,13 +1235,14 @@ export async function handlePublicProfilesRequest(env) {
             hideBranding: settings.customPage?.hideBranding === true,
             hideHeader: settings.customPage?.hideHeader === true,
             hideFooter: settings.customPage?.hideFooter === true,
+            iframeUrl: settings.customPage?.iframeUrl || '',
         };
 
         return createJsonResponse({
             success: true,
             data: publicProfiles,
             config: {
-                profileToken,
+                enablePublicPage: true,
                 announcement,
                 hero,
                 guestbook,
@@ -1040,7 +1251,7 @@ export async function handlePublicProfilesRequest(env) {
             },
         });
     } catch (e) {
-        console.error('[API Error /public/profiles]', e);
+        console.error('[API Error /public/profiles]', e?.message || e);
         return createErrorResponse('获取公开订阅组失败', 500);
     }
 }
@@ -1092,9 +1303,10 @@ export async function handlePublicConfig(request, env) {
 
 /**
  * 处理密码更新API
- * @param {Object} request - HTTP请求对象
- * @param {Object} env - Cloudflare环境对象
- * @returns {Promise<Response>} HTTP响应
+ * 请求体：{ currentPassword, newPassword }（兼容别名 oldPassword / password=newPassword）。
+ * 强制验旧密码 + 新密码 ≥8 位；成功后写哈希、删明文/备份、吊销全部旧会话，
+ * 并给当前浏览器签发新会话 Cookie（其它设备需重新登录）。
+ * 环境变量 ADMIN_PASSWORD 管理时明确拒绝并说明（旧版吞成 500）。
  */
 export async function handleUpdatePassword(request, env) {
     if (request.method !== 'POST') {
@@ -1102,16 +1314,26 @@ export async function handleUpdatePassword(request, env) {
     }
 
     try {
-        const { password } = await readJsonWithLimit(request, JSON_BODY_LIMITS.auth);
+        const body = await readJsonWithLimit(request, JSON_BODY_LIMITS.auth);
+        const currentPassword = body?.currentPassword ?? body?.oldPassword;
+        const newPassword = body?.newPassword ?? body?.password;
 
-        if (!password || typeof password !== 'string' || password.length < 6) {
-            return createErrorResponse('密码必须至少6位字符', 400);
+        const result = await changeAdminPassword(env, { currentPassword, newPassword });
+        if (!result.ok) {
+            return createJsonResponse(
+                { success: false, error: result.error, message: result.error },
+                result.status || 400
+            );
         }
 
-        await setAdminPassword(env, password);
-        return createJsonResponse({ success: true, message: '密码已更新' });
+        await bumpSessionVersion(env);
+        const cookieString = await issueSessionCookie(request, env);
+        return createJsonResponse({ success: true, message: '密码已更新，其它设备已注销' }, 200, {
+            'Set-Cookie': cookieString,
+        });
     } catch (e) {
-        console.error('[API Error /settings/password]', e);
-        return createErrorResponse('Failed to update password', 500);
+        console.error('[API Error /settings/password]', e?.message || e);
+        if (e?.status === 413) return createErrorResponse(e.message, 413);
+        return createErrorResponse('密码更新失败，请稍后重试', 500);
     }
 }

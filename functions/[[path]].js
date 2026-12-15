@@ -34,12 +34,15 @@ import { StorageFactory, SettingsCache } from './storage-adapter.js';
 import { KV_KEY_SETTINGS, DEFAULT_SETTINGS as defaultSettings } from './modules/config.js';
 import { handleCronTrigger } from './modules/notifications.js';
 import { authMiddleware, renewAuthSession } from './modules/auth-middleware.js';
+import { timingSafeEqual, timingSafeEqualSync } from './modules/security/crypto-utils.js';
+import { migrateSettings } from './modules/security/settings-schema.js';
 
 function parseCorsOrigins(env, requestUrl) {
     const configured = (env?.CORS_ORIGINS || '')
         .split(',')
         .map((origin) => origin.trim())
-        .filter(Boolean);
+        // 严格白名单：通配 '*' 不接受（带凭据反射任意源等于无 CORS 防护）。
+        .filter((origin) => origin && origin !== '*');
     const origins = configured.length ? configured : [requestUrl.origin];
     if (['localhost', '127.0.0.1'].includes(requestUrl.hostname)) {
         origins.push('http://localhost:5173', 'http://127.0.0.1:5173');
@@ -166,7 +169,10 @@ export async function onRequest(context) {
     try {
         const handleRequest = async () => {
             const settings = (await SettingsCache.get(env)) || {};
-            const config = migrateConfigSettings({ ...defaultSettings, ...settings });
+            const config = migrateConfigSettings({
+                ...defaultSettings,
+                ...migrateSettings(settings).settings,
+            });
 
             if (request.headers.get(INTERNAL_SPA_FETCH_HEADER) === '1') {
                 return applyNoStoreToHtmlResponse(await fetchStaticAsset(request, env, next));
@@ -177,7 +183,9 @@ export async function onRequest(context) {
 
             const firstSeg = url.pathname.split('/').filter(Boolean)[0];
             const isCustomTokenRoute =
-                firstSeg && (firstSeg === config.mytoken || firstSeg === config.profileToken);
+                firstSeg &&
+                (timingSafeEqualSync(firstSeg, config.mytoken) ||
+                    timingSafeEqualSync(firstSeg, config.profileToken));
 
             // 路由分发
             if (url.pathname.startsWith('/api/')) {
@@ -192,20 +200,19 @@ export async function onRequest(context) {
                 const expectedSecret = settings.cronSecret;
 
                 if (!expectedSecret) {
-                    return createJsonResponse(
-                        {
-                            error: 'Cron Secret 未配置',
-                            hint: '请在设置页面的「自动任务配置」中设置 Cron Secret',
-                        },
-                        500
-                    );
+                    // 不暴露功能存在性细节，统一 401。
+                    return createJsonResponse({ error: 'Unauthorized' }, 401);
                 }
 
-                const cronAuthHeader = request.headers.get('Authorization');
-                const cronSecretParam = url.searchParams.get('secret');
+                const cronAuthHeader = request.headers.get('Authorization') || '';
+                const bearerSecret = cronAuthHeader.replace(/^Bearer\s+/i, '');
+                // 兼容旧链接的 ?secret=（会进日志，建议改用 Authorization 头），
+                // 两条路径都做常量时间比较。
+                const cronSecretParam = url.searchParams.get('secret') || '';
                 const isAuthorized =
-                    cronAuthHeader === `Bearer ${expectedSecret}` ||
-                    cronSecretParam === expectedSecret;
+                    (await timingSafeEqual(bearerSecret, expectedSecret)) ||
+                    (cronSecretParam !== '' &&
+                        (await timingSafeEqual(cronSecretParam, expectedSecret)));
 
                 if (!isAuthorized) {
                     return createJsonResponse({ error: 'Unauthorized' }, 401);
@@ -397,21 +404,20 @@ export async function onRequest(context) {
         // Sliding session renewal: refresh active sessions after seven days.
         // Login and logout manage the cookie themselves and must not be renewed here.
         const isAuthCookieManagementRoute =
-            url.pathname === '/api/login' || url.pathname === '/api/logout';
+            url.pathname === '/api/login' ||
+            url.pathname === '/api/logout' ||
+            url.pathname === '/api/auth/logout-all' ||
+            url.pathname === '/api/logout-all' ||
+            url.pathname === '/api/auth/github/callback' ||
+            url.pathname === '/api/settings/password';
         if (isAuthCookieManagementRoute || request.method === 'OPTIONS') {
             return response;
         }
         return await renewAuthSession(request, env, response);
     } catch (error) {
         // 全局错误处理
-        console.error('[Main Handler Error]', error);
-        return createJsonResponse(
-            {
-                error: 'Internal Server Error',
-                message: error.message,
-            },
-            500
-        );
+        console.error('[Main Handler Error]', error?.message || error);
+        return createJsonResponse({ error: 'Internal Server Error' }, 500);
     }
 }
 

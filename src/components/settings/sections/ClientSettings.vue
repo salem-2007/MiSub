@@ -269,7 +269,7 @@
 <template>
     <div class="space-y-6">
         <div
-            class="rounded-xl border border-gray-100/80 bg-white/90 p-6 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
+            class="rounded-xl border border-gray-100/80 bg-white/90 p-5 shadow-sm dark:border-white/10 dark:bg-gray-900/70"
         >
             <div class="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
                 <SectionHeader
@@ -448,7 +448,7 @@
                         <!-- Left Column: Visual Identity (30-40%) -->
                         <div class="md:col-span-5 lg:col-span-4">
                             <div
-                                class="bg-gray-50 dark:bg-gray-700/30 misub-radius-lg p-6 flex flex-col items-center gap-8 h-full border border-gray-100 dark:border-gray-700/50"
+                                class="bg-gray-50 dark:bg-gray-700/30 misub-radius-lg p-5 flex flex-col items-center gap-8 h-full border border-gray-100 dark:border-gray-700/50"
                             >
                                 <div class="text-center space-y-3 w-full">
                                     <label

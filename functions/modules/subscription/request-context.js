@@ -15,6 +15,8 @@
  * @param {Array} allProfiles - 订阅组列表
  * @returns {{token: string, profileIdentifier: (string|null)}}
  */
+import { timingSafeEqualSync } from '../security/crypto-utils.js';
+
 export function resolveRequestContext(url, config, allProfiles) {
     let token = '';
     let profileIdentifier = null;
@@ -35,7 +37,10 @@ export function resolveRequestContext(url, config, allProfiles) {
     } else if (pathSegments.length === 2) {
         const [firstSeg, secondSeg] = pathSegments;
 
-        if (firstSeg === config.profileToken || firstSeg === config.mytoken) {
+        if (
+            timingSafeEqualSync(firstSeg, config.profileToken) ||
+            timingSafeEqualSync(firstSeg, config.mytoken)
+        ) {
             // /{token}/{profileId} — 订阅组访问
             token = firstSeg;
             profileIdentifier = secondSeg;

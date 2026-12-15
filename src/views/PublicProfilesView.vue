@@ -1,791 +1,874 @@
 <script setup>
-    import {
-        ref,
-        onMounted,
-        onUnmounted,
-        defineAsyncComponent,
-        nextTick,
-        computed,
-        watch,
-    } from 'vue';
-    import { useToastStore } from '../stores/toast.js';
-    import { getProfileShareIdentifier } from '../utils/profile-link.js';
-    import { hasStoredLocale, useI18n } from '../i18n/index.js';
+    import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+    import { Motion, useReducedMotion } from 'motion-v';
     import QRCode from 'qrcode';
+    import GlassIcon from '../components/glass/GlassIcon.vue';
+    import GlassButton from '../components/glass/GlassButton.vue';
+    import LiveGlassCard from '../components/glass/LiveGlassCard.vue';
+    import MaskedHeading from '../components/MaskedHeading.vue';
     import { api } from '../lib/http.js';
-    import ProfileGrid from '../components/public/ProfileGrid.vue';
-    import BaseIcon from '../components/ui/BaseIcon.vue';
-    import { parseCustomPageSource } from '../utils/custom-page-source.js';
+    import { useToastStore } from '../stores/toast.js';
+    import { hasStoredLocale, useI18n } from '../i18n/index.js';
     import { copyTextToClipboard } from '../utils/clipboard.js';
+    import { parseCustomPageSource } from '../utils/custom-page-source.js';
+    import { formatBytes } from '../lib/utils.js';
 
-    const isDev = import.meta.env.DEV;
-
-    const NodePreviewModal = defineAsyncComponent(
-        () => import('../components/modals/NodePreview/NodePreviewModal.vue')
-    );
+    /**
+     * 公开页（推翻重做，简洁色 Liquid Glass）。
+     * 后端不再下发裸 profileToken，链接全部由服务端拼好：
+     * - profile.links: { default, clash, singbox, surge, loon, quanx, egern, base64, v2ray, shadowrocket }
+     * - profile.subscriptionUrl（自适应链接，与 links.default 同义）
+     * 前端不自拼链接；某客户端键缺失时回落 links.default。
+     */
     const AnnouncementCard = defineAsyncComponent(
         () => import('../components/features/AnnouncementCard.vue')
     );
     const GuestbookModal = defineAsyncComponent(
         () => import('../components/modals/GuestbookModal.vue')
     );
-    const QuickImportModal = defineAsyncComponent(
-        () => import('../components/modals/QuickImportModal.vue')
-    );
     const CustomPublicRenderer = defineAsyncComponent(
         () => import('../components/public/CustomPublicRenderer.vue')
     );
 
-    const publicProfiles = ref([]);
-    const loading = ref(true);
-    const error = ref(null);
+    const { t, locale, setLocale } = useI18n();
+
+    /*
+     * 首页动画（motion.dev 手法，motion-v 实现）：大标题逐词遮罩升起
+     * （MaskedHeading）、副题/操作/搜索错峰弹簧入场、卡片与段落滚动触发
+     * 平滑显现（while-in-view once）。只动 transform/opacity；
+     * prefers-reduced-motion 时 initial 即终态、直接显现。
+     */
+    const reduceMotion = useReducedMotion();
+    const spring = { type: 'spring', stiffness: 200, damping: 26, mass: 0.9 };
+    const fadeUp = (delay = 0) => ({
+        initial: reduceMotion.value ? { opacity: 1, y: 0 } : { opacity: 0, y: 16 },
+        animate: { opacity: 1, y: 0 },
+        transition: { ...spring, delay: reduceMotion.value ? 0 : delay },
+    });
+    const inView = (i = 0) => ({
+        initial: reduceMotion.value ? { opacity: 1, y: 0 } : { opacity: 0, y: 16 },
+        whileInView: { opacity: 1, y: 0 },
+        viewport: { once: true, margin: '-40px' },
+        transition: { ...spring, delay: reduceMotion.value ? 0 : Math.min(i, 5) * 0.06 },
+    });
     const { showToast } = useToastStore();
-    const { t, setLocale } = useI18n();
+
+    const profiles = ref([]);
     const config = ref({});
+    const clients = ref([]);
+    const loading = ref(true);
+    const error = ref('');
+    const search = ref('');
+    const selectedClient = ref({});
+    const qrExpanded = ref(new Set());
+    const qrCanvases = ref({});
+    const showGuestbook = ref(false);
+
+    const CLIENTS = [
+        { id: 'default', label: 'Adaptive' },
+        { id: 'clash', label: 'Clash' },
+        { id: 'singbox', label: 'Sing-Box' },
+        { id: 'surge', label: 'Surge' },
+        { id: 'loon', label: 'Loon' },
+        { id: 'quanx', label: 'QuanX' },
+        { id: 'egern', label: 'Egern' },
+        { id: 'base64', label: 'Base64' },
+        { id: 'v2ray', label: 'V2rayN' },
+        { id: 'shadowrocket', label: 'Shadowrocket' },
+    ];
+
     const announcement = computed(() => config.value.announcement);
-    const heroConfig = computed(
-        () =>
-            config.value.hero || {
-                title1: t('publicProfiles.heroTitle1'),
-                title2: t('publicProfiles.heroTitle2'),
-                description: t('publicProfiles.heroDescription'),
-            }
-    );
     const guestbookConfig = computed(() => config.value.guestbook || {});
     const customPageConfig = computed(() => config.value.customPage || {});
-    const parsedCustomPageSource = computed(() =>
-        parseCustomPageSource(
-            customPageConfig.value.content || '',
-            customPageConfig.value.css || ''
-        )
+    // Hero 两段标题（设置>公开页 heroTitle1/heroTitle2）合并为一行展示，
+    // 不能只取 title1 把用户填的第二段丢掉。
+    const heroTitle = computed(() => {
+        const parts = [
+            config.value.hero?.title1 || config.value.heroTitle1,
+            config.value.hero?.title2 || config.value.heroTitle2,
+        ].filter((part) => typeof part === 'string' && part.trim());
+        return parts.length > 0 ? parts.join(' ') : t('publicProfiles.heroTitle1');
+    });
+    const heroLine = computed(
+        () => config.value.hero?.description || config.value.heroDescription || t('shell.public.heroLine')
     );
-    const isInitialLoading = computed(
-        () =>
-            loading.value &&
-            !error.value &&
-            publicProfiles.value.length === 0 &&
-            Object.keys(config.value || {}).length === 0
+    const firstProfile = computed(() => profiles.value[0] || null);
+    const totalNodes = computed(() =>
+        profiles.value.reduce((sum, p) => sum + (Number(p.nodeCount) || 0), 0)
     );
+    const copyFirstLabel = computed(() =>
+        firstProfile.value?.name
+            ? t('shell.public.copyNamed', { name: firstProfile.value.name })
+            : t('shell.public.copyFirst')
+    );
+    function scrollToFaq() {
+        document.getElementById('public-faq')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    const filteredProfiles = computed(() => {
+        const q = search.value.trim().toLowerCase();
+        if (!q) return profiles.value;
+        return profiles.value.filter((p) =>
+            `${p.name || ''} ${p.description || ''}`.toLowerCase().includes(q)
+        );
+    });
 
-    const initialDocumentTitle = typeof document !== 'undefined' ? document.title : '';
-    const initialDescription =
-        typeof document !== 'undefined'
-            ? document.querySelector('meta[name="description"]')?.getAttribute('content') || ''
-            : '';
+    function baseLink(profile) {
+        const links = profile.links || {};
+        return links.default || profile.subscriptionUrl || profile.link || profile.url || profile.shareUrl || '';
+    }
+    function clientOf(profile) {
+        return selectedClient.value[profile.id] || 'default';
+    }
+    function linkFor(profile) {
+        const links = profile.links || {};
+        return links[clientOf(profile)] || baseLink(profile);
+    }
 
-    const ensureDescriptionMeta = () => {
-        if (typeof document === 'undefined') return null;
-        let el = document.querySelector('meta[name="description"]');
-        if (!el) {
-            el = document.createElement('meta');
-            el.setAttribute('name', 'description');
-            document.head.appendChild(el);
-        }
-        return el;
-    };
+    async function copyLink(profile) {
+        const link = linkFor(profile);
+        const ok = link ? await copyTextToClipboard(link) : false;
+        showToast(ok ? t('shell.public.copied') : t('shell.public.copyFailed'), ok ? 'success' : 'error');
+    }
 
-    const applyCustomPageDocumentMeta = () => {
-        if (typeof document === 'undefined') return;
-        if (customPageConfig.value.enabled !== true) return;
+    function importLink(profile) {
+        const link = linkFor(profile);
+        if (!link) return;
+        const name = encodeURIComponent(profile.name || 'MiSub');
+        const url = encodeURIComponent(link);
+        const schemes = {
+            clash: `clash://install-config?url=${url}&name=${name}`,
+            singbox: `sing-box://import-remote-profile?url=${url}#${name}`,
+            surge: `surge:///install-config?url=${url}`,
+            shadowrocket: `shadowrocket://add/sub://${btoa(link)}?remark=${name}`,
+            v2ray: `v2rayng://install-config?url=${url}`,
+            base64: `v2rayng://install-config?url=${url}`,
+            loon: `loon://import?sub=${url}&name=${name}`,
+            quanx: `quantumult-x:///add-resource?remote-resource=${url}`,
+        };
+        const target = schemes[clientOf(profile)];
+        if (target) window.location.href = target;
+        else copyLink(profile);
+    }
 
-        const parsed = parsedCustomPageSource.value;
-        if (parsed.title) {
-            document.title = parsed.title;
-        }
-
-        if (parsed.description) {
-            const meta = ensureDescriptionMeta();
-            meta?.setAttribute('content', parsed.description);
-        }
-    };
-
-    const restoreCustomPageDocumentMeta = () => {
-        if (typeof document === 'undefined') return;
-        document.title = initialDocumentTitle;
-        const meta = document.querySelector('meta[name="description"]');
-        if (!meta) return;
-        if (initialDescription) {
-            meta.setAttribute('content', initialDescription);
-        } else {
-            meta.remove();
-        }
-    };
-
-    const showGuestbookModal = ref(false);
-    const showQuickImportModal = ref(false);
-    const selectedProfileForImport = ref(null);
-
-    const handleGuestbookTrigger = () => {
-        if (guestbookConfig.value && guestbookConfig.value.enabled === false) {
-            showToast(t('publicProfiles.guestbookDisabled'), 'warning');
+    async function toggleQr(profile) {
+        const next = new Set(qrExpanded.value);
+        if (next.has(profile.id)) {
+            next.delete(profile.id);
+            qrExpanded.value = next;
             return;
         }
-        showGuestbookModal.value = true;
-    };
+        next.add(profile.id);
+        qrExpanded.value = next;
+        await nextTick();
+        const canvas = qrCanvases.value[profile.id];
+        if (canvas && linkFor(profile)) {
+            try {
+                await QRCode.toCanvas(canvas, linkFor(profile), {
+                    width: 196,
+                    margin: 2,
+                    color: { dark: '#101014', light: '#ffffff' },
+                });
+            } catch {
+                showToast(t('publicProfiles.qrGenerateFailed'), 'error');
+            }
+        }
+    }
 
-    const handleGuestbookEvent = () => {
-        handleGuestbookTrigger();
-    };
+    function formatUpdated(profile) {
+        const raw = profile.updatedAt || profile.lastUpdate || profile.updated_at;
+        if (!raw) return '';
+        const date = new Date(raw);
+        if (!Number.isFinite(date.getTime())) return '';
+        return t('shell.public.updatedAt', {
+            time: date.toLocaleString(locale.value === 'en-US' ? 'en-US' : 'zh-CN', {
+                month: 'numeric',
+                day: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+            }),
+        });
+    }
+    function trafficRatio(profile) {
+        const traffic = profile.traffic || profile.userInfo;
+        const total = Number(traffic?.total || 0);
+        if (!total) return null;
+        const used = Number(traffic.used ?? (Number(traffic.upload || 0) + Number(traffic.download || 0)));
+        return Math.min(100, Math.max(0, (used / total) * 100));
+    }
+    function formatTraffic(profile) {
+        const traffic = profile.traffic || profile.userInfo;
+        if (!traffic) return '';
+        const total = Number(traffic.total || 0);
+        if (!total) return '';
+        const used = Number(traffic.used ?? (Number(traffic.upload || 0) + Number(traffic.download || 0)));
+        return t('shell.public.traffic', { used: formatBytes(used), total: formatBytes(total) });
+    }
 
-    const fetchPublicProfiles = async () => {
+    async function fetchProfiles() {
+        loading.value = true;
+        error.value = '';
         try {
-            loading.value = true;
-            error.value = null;
             const data = await api.get('/api/public/profiles');
             if (data.success) {
-                publicProfiles.value = data.data;
+                profiles.value = Array.isArray(data.data) ? data.data : [];
                 config.value = data.config || {};
-
-                // 应用服务端默认显示语言（仅当访客未显式选择过语言时）
                 const serverLocale = config.value.defaultLocale;
-                if (serverLocale && !hasStoredLocale()) {
-                    setLocale(serverLocale);
-                }
+                if (serverLocale && !hasStoredLocale()) setLocale(serverLocale);
             } else {
-                error.value = t('publicProfiles.fetchFailed');
+                error.value = t('shell.public.loadFailed');
             }
-        } catch (err) {
-            error.value = t('publicProfiles.fetchFailed');
-            console.error('Fetch error:', err);
+        } catch {
+            error.value = t('shell.public.loadFailed');
         } finally {
             loading.value = false;
         }
-    };
-
-    const copyLink = async (profile) => {
-        const token = config.value.profileToken || 'profiles';
-        const identifier = getProfileShareIdentifier(profile);
-        const link = `${window.location.origin}/${token}/${identifier}`;
-
-        const ok = await copyTextToClipboard(link);
-        showToast(
-            ok ? t('publicProfiles.linkCopied') : t('publicProfiles.copyFailedManual'),
-            ok ? 'success' : 'error'
-        );
-    };
-
-    const clients = ref([]);
-
-    const fetchClients = async () => {
+    }
+    async function fetchClients() {
         try {
             const data = await api.get('/api/clients');
-            if (data.success && data.data && data.data.length > 0) {
-                clients.value = data.data;
-            }
-        } catch (e) {
-            // 客户端列表属辅助信息（推荐下载），失败时保持该区块为空即可，不必打扰访客；
-            // 核心订阅数据由 loadProfiles 单独处理并向访客提示。
-            console.error('Failed to fetch clients', e);
+            if (data.success && Array.isArray(data.data)) clients.value = data.data;
+        } catch {
+            clients.value = [];
         }
-    };
+    }
 
-    const fetchClientVersions = async () => {
-        clients.value.forEach(async (client) => {
-            if (!client.repo) return;
-            try {
-                const data = await api.get(`/api/github/release?repo=${client.repo}`);
-                if (data && data.tag_name) {
-                    client.version = data.tag_name;
-                }
-            } catch (e) {
-                console.warn(`Failed to fetch version for ${client.name}`, e);
-            }
-        });
-    };
-
-    const getPlatformLabel = (p) => {
-        const map = {
-            windows: 'Windows',
-            macos: 'macOS',
-            linux: 'Linux',
-            android: 'Android',
-            ios: 'iOS',
-        };
-        return map[p] || p;
-    };
-
-    const getClientVersionLabel = (client) => {
-        if (client.version) return client.version;
-        if (!client.repo && client.platforms?.includes('ios'))
-            return t('publicProfiles.appStoreVersion');
-        return t('publicProfiles.stableVersion');
-    };
-
-    const showPreviewModal = ref(false);
-    const previewProfileId = ref(null);
-    const previewProfileName = ref('');
-
-    const handlePreview = (profile) => {
-        previewProfileId.value = profile.id;
-        previewProfileName.value = profile.name;
-        showPreviewModal.value = true;
-    };
-
-    const handleQuickImport = (profile) => {
-        selectedProfileForImport.value = profile;
-        showQuickImportModal.value = true;
-    };
-
-    // QR Code in Card
-    const expandedQRCards = ref(new Set());
-    const qrCanvasRefs = ref({});
-
-    const registerQrCanvas = (profileId, canvas) => {
-        if (!canvas) return;
-        qrCanvasRefs.value[profileId] = canvas;
-    };
-
-    const toggleQRCode = async (profile) => {
-        const profileId = profile.id;
-        if (expandedQRCards.value.has(profileId)) {
-            expandedQRCards.value.delete(profileId);
-        } else {
-            expandedQRCards.value.add(profileId);
-            await nextTick();
-            const canvas = qrCanvasRefs.value[profileId];
-            if (canvas) {
-                const token = config.value.profileToken || 'profiles';
-                const identifier = getProfileShareIdentifier(profile);
-                const link = `${window.location.origin}/${token}/${identifier}`;
-                try {
-                    await QRCode.toCanvas(canvas, link, {
-                        width: 200,
-                        margin: 2,
-                        color: { dark: '#000000', light: '#FFFFFF' },
-                    });
-                } catch (err) {
-                    // 生成失败时卡片内是空白，访客会以为功能坏了，需给出提示
-                    console.error('Failed to generate QR code:', err);
-                    showToast(t('publicProfiles.qrGenerateFailed'), 'error');
-                }
-            }
-        }
-    };
-
-    const isQRExpanded = (profileId) => expandedQRCards.value.has(profileId);
-
-    const downloadQRCode = (profile) => {
-        const canvas = qrCanvasRefs.value[profile.id];
-        if (!canvas) return;
-        const url = canvas.toDataURL('image/png');
-        const link = document.createElement('a');
-        link.download = `${profile.name || 'subscription'}-qrcode.png`;
-        link.href = url;
-        link.click();
-        showToast(t('publicProfiles.qrDownloaded'), 'success');
-    };
-
-    const getPlatformStyle = (p) => {
-        const map = {
-            windows:
-                'bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30',
-            macos: 'bg-slate-100 text-slate-700 dark:bg-slate-500/20 dark:text-slate-300 border border-slate-200 dark:border-slate-500/30',
-            linux: 'bg-orange-100 text-orange-800 dark:bg-orange-500/20 dark:text-orange-300 border border-orange-200 dark:border-orange-500/30',
-            android:
-                'bg-green-100 text-green-800 dark:bg-green-500/20 dark:text-green-300 border border-green-200 dark:border-green-500/30',
-            HarmonyOS:
-                'bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-300 border border-red-200 dark:border-red-500/30',
-            ios: 'bg-gray-800 text-white dark:bg-white dark:text-gray-900 border border-gray-700 dark:border-gray-200',
-        };
-        return map[p] || 'bg-gray-100 text-gray-800 border border-gray-200';
-    };
-
-    const ICONS = {
-        feedback:
-            'M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z',
-        error: 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z',
-        empty: 'M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2-2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4',
-        download: 'M17 8l4 4m0 0l-4 4m4-4H3',
-    };
-
-    onMounted(async () => {
-        fetchPublicProfiles();
-        await fetchClients();
-        fetchClientVersions();
-        if (typeof window !== 'undefined') {
-            window.addEventListener('open-guestbook', handleGuestbookEvent);
-        }
-    });
-
+    // 自定义公开页文档标题兼容（DOMPurify 净化在 CustomPublicRenderer 内）
+    const parsedCustom = computed(() =>
+        parseCustomPageSource(customPageConfig.value.content || '', customPageConfig.value.css || '')
+    );
     watch(
-        () => [
-            customPageConfig.value.enabled,
-            parsedCustomPageSource.value.title,
-            parsedCustomPageSource.value.description,
-        ],
+        () => [customPageConfig.value.enabled, parsedCustom.value.title],
         () => {
-            if (customPageConfig.value.enabled === true) {
-                applyCustomPageDocumentMeta();
-            } else {
-                restoreCustomPageDocumentMeta();
+            if (customPageConfig.value.enabled === true && parsedCustom.value.title) {
+                document.title = parsedCustom.value.title;
             }
-        },
-        { immediate: true }
+        }
     );
 
+    onMounted(() => {
+        fetchProfiles();
+        fetchClients();
+    });
     onUnmounted(() => {
-        if (typeof window !== 'undefined') {
-            window.removeEventListener('open-guestbook', handleGuestbookEvent);
-        }
-        restoreCustomPageDocumentMeta();
+        qrExpanded.value = new Set();
     });
 </script>
 
 <template>
-    <div
-        class="min-h-screen bg-transparent transition-colors duration-500 selection:bg-primary-500/30 selection:text-white relative"
-    >
-        <template v-if="isInitialLoading">
-            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-14">
-                <div class="space-y-6 animate-pulse">
-                    <div class="h-12 w-40 rounded-full bg-white/70 dark:bg-white/10"></div>
-                    <div class="space-y-4">
-                        <div
-                            class="h-12 w-full max-w-3xl rounded-3xl bg-white/80 dark:bg-white/10"
-                        ></div>
-                        <div
-                            class="h-12 w-full max-w-2xl rounded-3xl bg-white/70 dark:bg-white/10"
-                        ></div>
-                        <div
-                            class="h-4 w-full max-w-4xl rounded-full bg-white/60 dark:bg-white/10"
-                        ></div>
-                        <div
-                            class="h-4 w-full max-w-3xl rounded-full bg-white/50 dark:bg-white/10"
-                        ></div>
-                    </div>
-
-                    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6 pt-4">
-                        <div
-                            v-for="i in 6"
-                            :key="i"
-                            class="h-[260px] rounded-[28px] bg-white/70 dark:bg-white/5 border border-white/60 dark:border-white/5"
-                        ></div>
-                    </div>
-                </div>
-            </div>
-        </template>
-
-        <!-- 自定义渲染模式 -->
+    <div class="public-page">
         <CustomPublicRenderer
-            v-else-if="config.customPage?.enabled"
-            :class="
-                customPageConfig.useDefaultLayout !== false
-                    ? 'max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-12'
-                    : 'min-h-[100dvh] w-full'
-            "
+            v-if="config.customPage?.enabled"
+            :class="{ 'public-custom-full': config.customPage.useDefaultLayout === false }"
             :content="config.customPage.content"
             :css="config.customPage.css"
             :config="config"
-            :profiles="publicProfiles"
+            :profiles="profiles"
         >
             <template #hero>
-                <!-- Default Hero for Placeholder -->
-                <div class="relative pt-10 pb-10 lg:pt-16 lg:pb-14 z-10 overflow-visible">
-                    <div class="max-w-7xl mx-auto px-6 sm:px-8 lg:px-12">
-                        <h1
-                            class="text-4xl sm:text-6xl lg:text-8xl font-black tracking-tight leading-[1.1] mb-8 break-words"
-                        >
-                            <span class="block text-gray-900 dark:text-white">{{
-                                heroConfig.title1
-                            }}</span>
-                            <span
-                                class="block text-3xl sm:text-5xl lg:text-7xl bg-clip-text text-transparent bg-gradient-to-r from-primary-600 via-purple-500 to-indigo-500 dark:from-primary-400 dark:via-purple-400 dark:to-indigo-400 bg-[length:200%_auto] animate-gradient pb-2 mt-2"
-                            >
-                                {{ heroConfig.title2 }}
-                            </span>
-                        </h1>
-                        <p
-                            class="text-base md:text-lg text-gray-500 dark:text-gray-400 leading-relaxed font-medium max-w-5xl"
-                        >
-                            {{ heroConfig.description }}
-                        </p>
-                    </div>
-                </div>
+                <section class="public-hero">
+                    <h1>{{ heroTitle }}</h1>
+                    <p>{{ heroLine }}</p>
+                </section>
             </template>
-
             <template #announcements>
-                <div
-                    v-if="announcement && announcement.enabled"
-                    class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mb-8"
-                >
-                    <AnnouncementCard :announcement="announcement" />
-                </div>
+                <AnnouncementCard v-if="announcement?.enabled" :announcement="announcement" />
             </template>
-
             <template #profiles>
-                <div v-if="loading" role="status" aria-live="polite">
-                    {{ t('publicProfiles.loading') }}
-                </div>
+                <div v-if="loading" role="status">{{ t('publicProfiles.loading') }}</div>
                 <div v-else-if="error" role="alert">
                     <p>{{ error }}</p>
-                    <button type="button" @click="fetchPublicProfiles">
-                        {{ t('publicProfiles.retry') }}
-                    </button>
+                    <GlassButton @click="fetchProfiles">{{ t('shell.public.retry') }}</GlassButton>
                 </div>
-                <div v-else-if="publicProfiles.length === 0" role="status">
-                    {{ t('publicProfiles.empty') }}
+                <div v-else-if="profiles.length === 0" role="status">{{ t('shell.public.empty') }}</div>
+                <div v-else class="public-grid">
+                    <article v-for="profile in profiles" :key="profile.id" class="surface-card public-card">
+                        <h3>{{ profile.name }}</h3>
+                        <p v-if="profile.description" class="public-desc">{{ profile.description }}</p>
+                        <div class="public-card-actions">
+                            <GlassButton variant="primary" icon="copy" @click="copyLink(profile)">
+                                {{ t('shell.public.copy') }}
+                            </GlassButton>
+                            <GlassButton icon="download" @click="importLink(profile)">
+                                {{ t('shell.public.import') }}
+                            </GlassButton>
+                        </div>
+                    </article>
                 </div>
-                <ProfileGrid
-                    v-else
-                    :profiles="publicProfiles"
-                    :is-qr-expanded="isQRExpanded"
-                    :profile-token="config.profileToken || 'profiles'"
-                    @quick-import="handleQuickImport"
-                    @toggle-qr="toggleQRCode"
-                    @preview="handlePreview"
-                    @copy-link="copyLink"
-                    @download-qr="downloadQRCode"
-                    @register-canvas="registerQrCanvas"
-                />
             </template>
-
             <template #guestbook>
-                <button
-                    v-if="guestbookConfig?.enabled !== false"
-                    @click="handleGuestbookTrigger"
-                    class="px-6 py-2 bg-indigo-500 text-white rounded-lg"
-                >
+                <GlassButton v-if="guestbookConfig.enabled !== false" @click="showGuestbook = true">
                     {{ t('publicProfiles.guestbook') }}
-                </button>
+                </GlassButton>
             </template>
         </CustomPublicRenderer>
 
-        <!-- 默认布局模式 -->
         <template v-else>
-            <!-- Hero Section (Left Aligned & Open) -->
-            <div
-                class="relative pt-6 pb-8 sm:pt-10 sm:pb-10 lg:pt-16 lg:pb-14 z-10 overflow-visible"
-            >
-                <div
-                    class="max-w-7xl mx-auto px-6 sm:px-8 lg:px-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center relative"
-                >
-                    <!-- Left Content: Text (Wider column for no-wrap) -->
-                    <div class="text-left relative z-20 lg:col-span-12 xl:col-span-12">
-                        <!-- Badge -->
-                        <div
-                            class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-primary-200/50 dark:border-white/10 bg-white/50 dark:bg-white/5 backdrop-blur-md mb-8 shadow-sm animate-fade-in-up"
-                        >
-                            <span class="relative flex h-2 w-2">
-                                <span
-                                    class="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary-400 opacity-75"
-                                ></span>
-                                <span
-                                    class="relative inline-flex rounded-full h-2 w-2 bg-primary-500"
-                                ></span>
-                            </span>
-                            <span
-                                class="text-xs font-bold text-primary-700 dark:text-primary-300 tracking-widest uppercase"
-                                >{{ t('publicProfiles.badge') }}</span
-                            >
-                        </div>
+            <LiveGlassCard as="section" fallback-class="glass-regular glass-specular public-hero" class="public-hero">
+                <MaskedHeading :text="heroTitle" />
+                <Motion as="p" v-bind="fadeUp(0.18)">{{ heroLine }}</Motion>
+                <Motion v-if="profiles.length" class="public-hero-meta" v-bind="fadeUp(0.26)">
+                    <span>{{ t('shell.public.groupsCount', { count: profiles.length }) }}</span>
+                    <span v-if="totalNodes" aria-hidden="true" class="public-dot"></span>
+                    <span v-if="totalNodes">{{ t('shell.public.totalNodes', { count: totalNodes }) }}</span>
+                    <span v-if="formatUpdated(firstProfile)" aria-hidden="true" class="public-dot"></span>
+                    <span v-if="formatUpdated(firstProfile)">{{ formatUpdated(firstProfile) }}</span>
+                </Motion>
+                <Motion class="public-hero-actions" v-bind="fadeUp(0.32)">
+                    <GlassButton
+                        v-if="firstProfile"
+                        variant="primary"
+                        icon="copy"
+                        @click="copyLink(firstProfile)"
+                    >
+                        {{ copyFirstLabel }}
+                    </GlassButton>
+                    <a href="#public-faq" class="public-hero-ghost" @click.prevent="scrollToFaq">
+                        {{ t('shell.public.howToUse') }}
+                    </a>
+                </Motion>
+            </LiveGlassCard>
 
-                        <div v-if="isInitialLoading" class="max-w-5xl space-y-4 animate-pulse">
-                            <div
-                                class="h-10 w-44 rounded-2xl bg-white/75 dark:bg-white/10 sm:h-14 sm:w-56 lg:h-16 lg:w-72"
-                            ></div>
-                            <div
-                                class="h-10 w-56 rounded-2xl bg-white/70 dark:bg-white/10 sm:h-14 sm:w-72 lg:h-16 lg:w-96"
-                            ></div>
-                            <div
-                                class="h-4 w-full max-w-3xl rounded-full bg-white/65 dark:bg-white/10"
-                            ></div>
-                            <div
-                                class="h-4 w-5/6 max-w-2xl rounded-full bg-white/55 dark:bg-white/10"
-                            ></div>
-                        </div>
+            <AnnouncementCard
+                v-if="announcement?.enabled"
+                :announcement="announcement"
+                class="public-announcement"
+            />
 
-                        <template v-else>
-                            <h1
-                                class="text-4xl sm:text-6xl lg:text-8xl font-black tracking-tight leading-[1.1] mb-8 animate-fade-in-up delay-100 break-words"
-                            >
-                                <span class="block text-gray-900 dark:text-white drop-shadow-sm">
-                                    {{ heroConfig.title1 }}
-                                </span>
-                                <span
-                                    class="block text-3xl sm:text-5xl lg:text-7xl bg-clip-text text-transparent bg-gradient-to-r from-primary-600 via-purple-500 to-indigo-500 dark:from-primary-400 dark:via-purple-400 dark:to-indigo-400 bg-[length:200%_auto] animate-gradient pb-2 mt-2"
-                                >
-                                    {{ heroConfig.title2 }}
-                                </span>
-                            </h1>
-
-                            <p
-                                class="text-base md:text-lg text-gray-500 dark:text-gray-400 leading-relaxed font-medium max-w-5xl mb-10 animate-fade-in-up delay-200 break-words"
-                            >
-                                {{ heroConfig.description }}
-                            </p>
-                        </template>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Content Section -->
-            <div class="relative z-20 pb-24">
-                <!-- Subscription Section -->
-                <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-                    <!-- Announcement Section -->
-                    <AnnouncementCard
-                        v-if="announcement && announcement.enabled"
-                        :announcement="announcement"
-                        class="mb-10"
+            <Motion class="public-search-row" v-bind="fadeUp(0.4)">
+                <div class="glass-thin public-search">
+                    <GlassIcon name="search" :size="18" />
+                    <input
+                        v-model="search"
+                        type="search"
+                        :placeholder="t('shell.public.searchPlaceholder')"
+                        :aria-label="t('shell.public.searchPlaceholder')"
                     />
-
-                    <!-- Loading State -->
-                    <div
-                        v-if="loading"
-                        class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8"
+                    <button
+                        v-if="search"
+                        type="button"
+                        class="public-search-clear"
+                        :aria-label="t('shell.public.clearSearch')"
+                        @click="search = ''"
                     >
-                        <div
-                            v-for="i in 6"
-                            :key="i"
-                            class="h-[300px] bg-white dark:bg-gray-800 misub-radius-lg p-6 shadow-sm border border-gray-100 dark:border-gray-700 animate-pulse"
-                        >
-                            <div class="flex items-center gap-4 mb-6">
-                                <div
-                                    class="h-12 w-12 bg-gray-200 dark:bg-gray-700 misub-radius-lg"
-                                ></div>
-                                <div class="h-6 bg-gray-200 dark:bg-gray-700 rounded w-1/2"></div>
-                            </div>
-                            <div class="h-4 bg-gray-200 dark:bg-gray-700 rounded w-full mb-3"></div>
-                            <div class="h-4 bg-gray-200 dark:bg-gray-700 rounded w-5/6 mb-8"></div>
-                            <div
-                                class="mt-auto h-12 bg-gray-100 dark:bg-gray-700/50 misub-radius-lg"
-                            ></div>
-                        </div>
-                    </div>
-
-                    <!-- Error State -->
-                    <div
-                        v-else-if="error"
-                        class="text-center py-20 bg-white/50 dark:bg-gray-800/50 misub-radius-lg border border-red-100 dark:border-red-900/30 backdrop-blur-sm"
-                    >
-                        <div
-                            class="inline-flex items-center justify-center w-20 h-20 rounded-full bg-red-50 dark:bg-red-900/20 mb-6"
-                        >
-                            <BaseIcon
-                                :path="ICONS.error"
-                                className="w-10 h-10 text-red-500 dark:text-red-400"
-                            />
-                        </div>
-                        <h3 class="text-xl font-bold text-gray-900 dark:text-white mb-2">
-                            {{ t('publicProfiles.loadFailed') }}
-                        </h3>
-                        <p class="text-gray-500 dark:text-gray-400 mb-6">{{ error }}</p>
-                        <button
-                            @click="fetchPublicProfiles"
-                            class="px-6 py-2.5 bg-primary-600 hover:bg-primary-700 text-white font-medium misub-radius-lg shadow-lg shadow-primary-600/20 transition-all active:scale-95"
-                        >
-                            {{ t('publicProfiles.retry') }}
-                        </button>
-                    </div>
-                    <div
-                        v-else-if="publicProfiles.length === 0"
-                        role="status"
-                        class="py-16 text-center text-gray-500 dark:text-gray-400"
-                    >
-                        {{ t('publicProfiles.empty') }}
-                    </div>
-
-                    <!-- Profile Grid -->
-                    <div v-else-if="publicProfiles.length > 0" class="animate-fade-in-up delay-300">
-                        <ProfileGrid
-                            :profiles="publicProfiles"
-                            :is-qr-expanded="isQRExpanded"
-                            :profile-token="config.profileToken || 'profiles'"
-                            @quick-import="handleQuickImport"
-                            @toggle-qr="toggleQRCode"
-                            @preview="handlePreview"
-                            @copy-link="copyLink"
-                            @download-qr="downloadQRCode"
-                            @register-canvas="registerQrCanvas"
-                        />
-                    </div>
+                        <GlassIcon name="x" :size="16" />
+                    </button>
                 </div>
+                <span v-if="!loading && profiles.length" class="public-result-count" aria-live="polite">
+                    {{ t('shell.public.groupsCount', { count: filteredProfiles.length }) }}
+                </span>
+            </Motion>
 
-                <!-- Clients Section (Visually Separated) -->
-                <div
-                    class="mt-10 pt-8 pb-8 sm:mt-16 sm:pt-12 sm:pb-10 border-t border-transparent bg-transparent dark:bg-transparent backdrop-blur-sm"
+            <section v-if="loading" class="public-grid" aria-busy="true">
+                <div v-for="i in 3" :key="i" class="surface-card public-card public-skeleton" aria-hidden="true">
+                    <span class="sk sk-title"></span><span class="sk sk-meta"></span>
+                    <span class="sk sk-field"></span><span class="sk sk-actions"></span>
+                </div>
+            </section>
+
+            <section v-else-if="error" class="surface-card public-state" role="alert">
+                <GlassIcon name="alert" :size="26" />
+                <p>{{ error }}</p>
+                <GlassButton variant="primary" @click="fetchProfiles">
+                    {{ t('shell.public.retry') }}
+                </GlassButton>
+            </section>
+
+            <section v-else-if="profiles.length === 0" class="surface-card public-state" role="status">
+                <GlassIcon name="search" :size="26" />
+                <p>{{ t('shell.public.empty') }}</p>
+                <GlassButton variant="primary" @click="fetchProfiles">
+                    {{ t('shell.public.refresh') }}
+                </GlassButton>
+            </section>
+
+            <section v-else-if="filteredProfiles.length === 0" class="surface-card public-state" role="status">
+                <GlassIcon name="search" :size="26" />
+                <p>{{ t('shell.public.emptySearch') }}</p>
+                <GlassButton variant="primary" @click="search = ''">
+                    {{ t('shell.public.clearSearch') }}
+                </GlassButton>
+            </section>
+
+            <section v-else class="public-grid">
+                <Motion
+                    v-for="(profile, i) in filteredProfiles"
+                    :key="profile.id"
+                    class="public-card-wrap"
+                    v-bind="inView(i)"
                 >
-                    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-                        <div class="text-center mb-16 relative">
-                            <div class="relative inline-flex flex-col items-center">
-                                <span
-                                    class="text-sm font-bold tracking-widest text-primary-600 dark:text-primary-400 uppercase mb-2"
-                                    >{{ t('publicProfiles.clientsEyebrow') }}</span
-                                >
-                                <h2
-                                    class="text-3xl md:text-4xl font-extrabold text-gray-900 dark:text-white tracking-tight"
-                                >
-                                    {{ t('publicProfiles.clientsTitle') }}
-                                </h2>
-                                <p class="mt-4 text-gray-500 dark:text-gray-400 max-w-2xl mx-auto">
-                                    {{ t('publicProfiles.clientsDescription') }}
-                                </p>
-                            </div>
-                        </div>
+                <article class="surface-card public-card">
+                    <header>
+                        <h2>{{ profile.name }}</h2>
+                        <button
+                            type="button"
+                            class="public-qr-btn"
+                            :class="{ 'is-open': qrExpanded.has(profile.id) }"
+                            :title="t('shell.public.qr')"
+                            :aria-label="t('shell.public.qr')"
+                            :aria-expanded="qrExpanded.has(profile.id)"
+                            @click="toggleQr(profile)"
+                        >
+                            <GlassIcon name="qr" :size="19" />
+                        </button>
+                    </header>
+                    <p v-if="profile.description" class="public-desc">{{ profile.description }}</p>
+                    <ul class="public-meta">
+                        <li v-if="profile.nodeCount != null" class="public-meta-strong">
+                            {{ t('shell.public.nodesCount', { count: profile.nodeCount }) }}
+                        </li>
+                        <li v-if="formatUpdated(profile)">{{ formatUpdated(profile) }}</li>
+                        <li v-if="formatTraffic(profile)">{{ formatTraffic(profile) }}</li>
+                    </ul>
 
-                        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 lg:gap-8">
-                            <div
-                                v-for="client in clients"
-                                :key="client.name"
-                                class="group relative glass-panel dark:bg-white/5 backdrop-blur-2xl rounded-[2rem] p-6 shadow-xl border border-white/40 dark:border-white/5 hover:border-primary-500/30 transition-all duration-300 hover:shadow-primary-500/5"
-                            >
-                                <div class="flex items-start gap-5">
-                                    <div
-                                        class="h-12 w-12 misub-radius-lg flex items-center justify-center text-3xl shadow-sm bg-gray-50 dark:bg-white/5 border border-gray-100 dark:border-white/5 group-hover:scale-105 transition-transform duration-300 shrink-0 overflow-hidden"
-                                    >
-                                        <img
-                                            v-if="
-                                                client.icon &&
-                                                (client.icon.includes('/') ||
-                                                    client.icon.startsWith('data:'))
-                                            "
-                                            :src="client.icon"
-                                            :alt="client.name"
-                                            class="w-full h-full object-cover rounded-lg p-1"
-                                        />
-                                        <span v-else>{{ client.icon }}</span>
-                                    </div>
-
-                                    <div class="flex-1 min-w-0 pt-1">
-                                        <div class="flex items-center justify-between mb-2">
-                                            <h3
-                                                class="text-lg font-bold text-gray-900 dark:text-white truncate"
-                                            >
-                                                {{ client.name }}
-                                            </h3>
-                                        </div>
-                                        <div class="flex flex-wrap gap-1 mb-2">
-                                            <span
-                                                v-for="platform in client.platforms"
-                                                :key="platform"
-                                                class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border"
-                                                :class="{
-                                                    'bg-blue-50 text-blue-600 border-blue-200 dark:bg-blue-900/20 dark:text-blue-300 dark:border-blue-900/50':
-                                                        platform === 'windows',
-                                                    'bg-gray-100 text-gray-600 border-gray-200 dark:bg-gray-700/50 dark:text-gray-300 dark:border-gray-600':
-                                                        platform === 'macos' || platform === 'ios',
-                                                    'bg-green-50 text-green-600 border-green-200 dark:bg-green-900/20 dark:text-green-300 dark:border-green-900/50':
-                                                        platform === 'android',
-                                                    'bg-orange-50 text-orange-600 border-orange-200 dark:bg-orange-900/20 dark:text-orange-300 dark:border-orange-900/50':
-                                                        platform === 'linux',
-                                                }"
-                                            >
-                                                {{ getPlatformLabel(platform) }}
-                                            </span>
-                                        </div>
-                                        <p
-                                            class="text-gray-500 dark:text-gray-400 text-sm line-clamp-2 leading-relaxed h-12"
-                                        >
-                                            {{ client.description }}
-                                        </p>
-                                    </div>
-                                </div>
-
-                                <div
-                                    class="mt-6 flex items-center justify-between pt-4 border-t border-gray-50 dark:border-white/5"
-                                >
-                                    <span
-                                        class="text-xs text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-white/5 px-2 py-1 misub-radius-md"
-                                    >
-                                        {{ getClientVersionLabel(client) }}
-                                    </span>
-
-                                    <a
-                                        :href="client.url"
-                                        target="_blank"
-                                        class="text-sm font-bold text-primary-600 dark:text-primary-400 hover:text-primary-700 dark:hover:text-primary-300 flex items-center gap-1 group/link"
-                                    >
-                                        {{ t('publicProfiles.download') }}
-                                        <BaseIcon
-                                            :path="ICONS.download"
-                                            className="w-4 h-4 transform group-hover/link:translate-x-0.5 transition-transform"
-                                        />
-                                    </a>
-                                </div>
-                            </div>
-                        </div>
+                    <div
+                        v-if="trafficRatio(profile) != null"
+                        class="public-traffic-bar"
+                        role="img"
+                        :aria-label="formatTraffic(profile)"
+                    >
+                        <span :style="{ width: `${trafficRatio(profile)}%` }"></span>
                     </div>
+                    <label class="public-client-label">
+                        <span>{{ t('shell.public.client') }}</span>
+                        <select
+                            :value="clientOf(profile)"
+                            :aria-label="t('shell.public.client')"
+                            @change="selectedClient[profile.id] = $event.target.value"
+                        >
+                            <option v-for="client in CLIENTS" :key="client.id" :value="client.id">
+                                {{ client.label }}
+                            </option>
+                        </select>
+                    </label>
+
+                    <div v-if="qrExpanded.has(profile.id)" class="public-qr">
+                        <canvas :ref="(el) => (qrCanvases[profile.id] = el)" width="196" height="196"></canvas>
+                    </div>
+
+                    <div class="public-card-actions">
+                        <GlassButton variant="primary" icon="copy" @click="copyLink(profile)">
+                            {{ t('shell.public.copy') }}
+                        </GlassButton>
+                        <GlassButton icon="download" @click="importLink(profile)">
+                            {{ t('shell.public.import') }}
+                        </GlassButton>
+                    </div>
+                </article>
+                </Motion>
+            </section>
+
+            <section v-if="clients.length" class="public-clients">
+                <h2>{{ t('publicProfiles.clientsTitle') }}</h2>
+                <div class="public-grid">
+                    <Motion
+                        v-for="(client, i) in clients"
+                        :key="client.id || client.name"
+                        class="public-card-wrap"
+                        v-bind="inView(i)"
+                    >
+                    <article class="surface-card public-card">
+                        <h3>{{ client.name }}</h3>
+                        <p v-if="client.description" class="public-desc">{{ client.description }}</p>
+                        <a
+                            v-if="client.url"
+                            class="public-download"
+                            :href="client.url"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                        >
+                            {{ t('publicProfiles.download') }}
+                            <GlassIcon name="external" :size="15" />
+                        </a>
+                    </article>
+                    </Motion>
                 </div>
-            </div>
+            </section>
+
+            <section id="public-faq" class="public-faq">
+                <h2>{{ t('shell.public.faqTitle') }}</h2>
+                <Motion v-for="n in 3" :key="n" v-bind="inView(n - 1)">
+                <details class="surface-card public-faq-item">
+                    <summary>
+                        {{ t(`shell.public.faq${n}Q`) }}
+                        <GlassIcon name="chevronDown" :size="17" />
+                    </summary>
+                    <p>{{ t(`shell.public.faq${n}A`) }}</p>
+                </details>
+                </Motion>
+                <div v-if="guestbookConfig.enabled" class="public-guestbook">
+                    <GlassButton @click="showGuestbook = true">
+                        {{ t('publicProfiles.guestbook') }}
+                    </GlassButton>
+                </div>
+            </section>
+
+            <Motion
+                v-if="firstProfile"
+                as="section"
+                class="glass-regular glass-specular public-cta"
+                v-bind="inView(0)"
+            >
+                <h2>{{ t('shell.public.ctaTitle') }}</h2>
+                <p>{{ t('shell.public.ctaLine') }}</p>
+                <GlassButton variant="primary" icon="copy" @click="copyLink(firstProfile)">
+                    {{ copyFirstLabel }}
+                </GlassButton>
+            </Motion>
         </template>
 
-        <!-- Modals -->
-        <NodePreviewModal
-            v-if="showPreviewModal"
-            :show="showPreviewModal"
-            @update:show="showPreviewModal = $event"
-            :profile-id="previewProfileId"
-            :profile-name="previewProfileName"
-            api-endpoint="/api/public/preview"
-        />
-
-        <GuestbookModal
-            :show="showGuestbookModal"
-            :config="guestbookConfig"
-            @close="showGuestbookModal = false"
-        />
-
-        <QuickImportModal
-            :show="showQuickImportModal"
-            :profile="selectedProfileForImport"
-            :clients="clients"
-            :profile-token="config.profileToken || 'profiles'"
-            @close="showQuickImportModal = false"
-        />
+        <GuestbookModal :show="showGuestbook" :config="guestbookConfig" @close="showGuestbook = false" />
     </div>
 </template>
 
 <style scoped>
-    /* Entrance Animations */
-    @keyframes fadeInUp {
-        from {
-            opacity: 0;
-            transform: translateY(20px);
-        }
-        to {
-            opacity: 1;
-            transform: translateY(0);
-        }
+    /* 自定义公开页关闭默认布局时全幅渲染（外壳 PublicLayout 同步放宽） */
+    .public-custom-full {
+        width: 100%;
+        min-height: 100dvh;
     }
-
-    .animate-fade-in-up {
-        animation: fadeInUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        opacity: 0;
+    .public-hero {
+        position: relative;
+        isolation: isolate;
+        overflow: hidden;
+        padding: var(--hero-pad);
+        border-radius: var(--sheet-radius);
+        margin-bottom: var(--gap-stack);
     }
-
-    .delay-100 {
-        animation-delay: 100ms;
+    /* Hero 背景光场：中性渐变慢速流动（只动 transform/opacity）；
+       背景动画关闭 / plain 预设 / reduced-motion 时静止 */
+    .public-hero::before {
+        content: '';
+        position: absolute;
+        inset: -30% -10%;
+        z-index: 0;
+        pointer-events: none;
+        background:
+            radial-gradient(42% 52% at 18% 8%, var(--bg-glow-1), transparent 70%),
+            radial-gradient(38% 48% at 88% 0%, var(--bg-glow-2), transparent 70%),
+            radial-gradient(46% 56% at 55% 115%, var(--bg-glow-1), transparent 72%);
+        opacity: 0.58;
+        will-change: transform, opacity;
     }
-    .delay-200 {
-        animation-delay: 200ms;
+    .public-hero > * {
+        position: relative;
+        z-index: 1;
     }
-    .delay-300 {
-        animation-delay: 300ms;
+    html[data-bg-anim='on']:not([data-bg='plain']) .public-hero::before {
+        animation: hero-glow-drift 16s ease-in-out infinite alternate;
     }
-
-    /* Custom Scrollbar for nicer feel */
-    ::-webkit-scrollbar {
-        width: 6px;
+    @keyframes hero-glow-drift {
+        from { transform: translate3d(-2.5%, -1.5%, 0) scale(1); opacity: 0.62; }
+        50% { opacity: 0.82; }
+        to { transform: translate3d(2.5%, 2%, 0) scale(1.07); opacity: 0.68; }
     }
-
-    ::-webkit-scrollbar-track {
+    @media (prefers-reduced-motion: reduce) {
+        .public-hero::before { animation: none !important; }
+    }
+    @media (max-width: 767px) {
+        .public-hero, .public-cta { padding: var(--card-pad-lg); }
+    }
+    .public-hero-actions {
+        display: flex;
+        gap: var(--gap-actions);
+        flex-wrap: wrap;
+        margin-top: var(--gap-section);
+    }
+    .public-hero-ghost {
+        display: inline-flex; align-items: center; min-height: var(--control-h); padding: 10px var(--control-pad-x);
+        border-radius: var(--radius-pill); color: var(--text-2); font-size: var(--body-size); font-weight: 600;
+        text-decoration: none;
+        transition: background-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+    }
+    .public-hero-ghost:active { transform: scale(0.97); }
+    @media (hover: hover) and (pointer: fine) {
+        .public-hero-ghost:hover { background: var(--surface-hover); color: var(--text-1); }
+    }
+    .public-cta {
+        margin-top: var(--gap-public-section);
+        padding: var(--hero-pad);
+        border-radius: var(--sheet-radius);
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: var(--gap-actions);
+    }
+    .public-cta h2 { font-size: clamp(22px, 4vw, 30px); margin: 0; color: var(--text-1); }
+    .public-cta p { margin: 0 0 var(--gap-grid); color: var(--text-2); font-size: var(--body-size); line-height: 1.6; }
+    .public-hero :deep(h1) {
+        font-size: clamp(32px, 6vw, 52px);
+        line-height: 1.08;
+        margin: 0;
+        color: var(--text-1);
+        overflow-wrap: anywhere;
+    }
+    .public-hero p {
+        max-width: 34em;
+        margin: var(--gap-stack) 0 0;
+        font-size: 16px;
+        line-height: 1.6;
+        color: var(--text-2);
+    }
+    .public-announcement {
+        margin-bottom: var(--gap-stack);
+    }
+    .public-search {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        max-width: var(--search-max);
+        min-height: var(--control-h-lg);
+        padding: 4px var(--control-pad-x);
+        border-radius: var(--radius-pill);
+        color: var(--text-3);
+        margin-bottom: var(--gap-stack);
+    }
+    .public-search input {
+        flex: 1;
+        min-width: 0;
+        min-height: var(--control-h);
+        border: 0;
         background: transparent;
+        color: var(--text-1);
+        font-size: 16px;
+        outline: none;
+    }
+    .public-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: var(--gap-grid);
+    }
+    @media (min-width: 720px) {
+        .public-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
+    @media (min-width: 1024px) {
+        .public-grid {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+    }
+    .public-card-wrap { min-width: 0; display: flex; }
+    .public-card {
+        flex: 1;
+        padding: var(--card-pad);
+        border-radius: var(--card-radius);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        min-width: 0;
+        transition: transform var(--duration-base) var(--ease-spring),
+            border-color var(--duration-fast) var(--ease-out);
+    }
+    @media (hover: hover) and (pointer: fine) {
+        .public-card:hover { transform: translateY(-2px); border-color: var(--border-standard); }
+    }
+    .public-card:active { transform: scale(0.99); }
+    @media (prefers-reduced-motion: reduce) {
+        .public-card { transition: none; }
+        .public-card:hover, .public-card:active { transform: none; }
+    }
+    .public-card header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+    }
+    .public-card h2,
+    .public-card h3 {
+        font-size: var(--section-title-size);
+        margin: 0;
+        color: var(--text-1);
+        overflow-wrap: anywhere;
+    }
+    .public-qr-btn {
+        width: var(--icon-btn);
+        height: var(--icon-btn);
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 0;
+        border-radius: var(--radius-pill);
+        background: var(--surface-hover);
+        color: var(--text-2);
+        cursor: pointer;
+    }
+    .public-desc {
+        margin: 0;
+        color: var(--text-2);
+        font-size: var(--body-size);
+        line-height: 1.55;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+    .public-meta {
+        list-style: none;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 14px;
+        margin: 0;
+        padding: 0;
+        color: var(--text-3);
+        font-size: var(--micro-size);
+    }
+    .public-client-label {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: var(--caption-size);
+        color: var(--text-3);
+        margin-top: auto;
+    }
+    .public-client-label select {
+        min-height: var(--control-h);
+        max-width: 58%;
+        padding: 8px 12px;
+        border: 1px solid var(--border-standard);
+        border-radius: var(--radius-pill);
+        background: var(--surface-1);
+        color: var(--text-1);
+        font-size: var(--body-size);
+    }
+    .public-qr {
+        display: flex;
+        justify-content: center;
+        padding: 10px 0 2px;
+    }
+    .public-qr canvas {
+        border-radius: var(--field-radius);
+        max-width: 100%;
+        height: auto;
+    }
+    .public-card-actions {
+        display: flex;
+        gap: var(--gap-actions);
+        flex-wrap: wrap;
+    }
+    .public-card-actions > * {
+        flex: 1;
+    }
+    .public-state {
+        padding: 44px var(--card-pad-lg);
+        border-radius: var(--card-radius);
+        text-align: center;
+        color: var(--text-2);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: var(--gap-grid);
+    }
+    .public-state p {
+        margin: 0;
+    }
+    .public-skeleton {
+        min-height: 220px;
+        opacity: 0.55;
+    }
+    .public-clients,
+    .public-faq {
+        margin-top: var(--gap-public-section);
+    }
+    .public-clients h2,
+    .public-faq h2 {
+        font-size: 20px;
+        margin: 0 0 var(--gap-grid);
+        color: var(--text-1);
+    }
+    .public-download {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: var(--control-h);
+        color: var(--accent);
+        font-weight: 650;
+        font-size: var(--body-size);
+        text-decoration: none;
+        margin-top: auto;
+    }
+    .public-faq-item {
+        border-radius: var(--inner-radius);
+        padding: 4px var(--card-pad-sm);
+        margin-bottom: var(--gap-grid);
+    }
+    .public-faq-item summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: var(--control-h-lg);
+        cursor: pointer;
+        font-weight: 600;
+        color: var(--text-1);
+        list-style: none;
+    }
+    .public-faq-item summary::-webkit-details-marker {
+        display: none;
+    }
+    .public-faq-item p {
+        margin: 0 0 var(--gap-stack);
+        color: var(--text-2);
+        font-size: var(--body-size);
+        line-height: 1.65;
+    }
+    .public-guestbook {
+        margin-top: var(--gap-stack);
     }
 
-    ::-webkit-scrollbar-thumb {
-        background: var(--color-slate-300);
-        border-radius: 3px;
+    .public-hero-meta {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+        margin-top: var(--gap-grid); color: var(--text-3);
+        font-size: var(--caption-size); font-variant-numeric: tabular-nums;
     }
-
-    ::-webkit-scrollbar-thumb:hover {
-        background: var(--color-slate-400);
+    .public-dot { width: 3px; height: 3px; border-radius: 50%; background: var(--text-3); opacity: 0.7; }
+    .public-search-row {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: var(--gap-grid); margin-bottom: var(--gap-stack);
     }
-
-    .dark ::-webkit-scrollbar-thumb {
-        background: var(--color-slate-600);
+    .public-search-row .public-search { flex: 1; margin-bottom: 0; }
+    .public-result-count { color: var(--text-3); font-size: var(--caption-size); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .public-search:focus-within { box-shadow: var(--focus-ring); }
+    .public-search input::-webkit-search-cancel-button { display: none; }
+    .public-search-clear {
+        width: var(--icon-btn); height: var(--icon-btn); flex-shrink: 0; margin-right: -8px;
+        display: inline-flex; align-items: center; justify-content: center;
+        border: 0; border-radius: var(--radius-pill); background: transparent;
+        color: var(--text-3); cursor: pointer;
     }
-
-    .dark ::-webkit-scrollbar-thumb:hover {
-        background: var(--color-slate-500);
+    @media (hover: hover) and (pointer: fine) {
+        .public-search-clear:hover { background: var(--surface-hover); color: var(--text-1); }
+        .public-qr-btn:hover { background: var(--surface-active); color: var(--text-1); }
+        .public-faq-item summary:hover { color: var(--accent); }
+    }
+    .public-qr-btn { transition: background-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out); }
+    .public-qr-btn:active { transform: scale(0.94); }
+    .public-qr-btn.is-open { background: var(--accent-soft); color: var(--accent); }
+    .public-meta-strong { color: var(--text-1); font-weight: 650; }
+    .public-traffic-bar { height: 5px; border-radius: var(--radius-pill); background: var(--surface-3); overflow: hidden; }
+    .public-traffic-bar span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+    .public-card:hover { box-shadow: var(--shadow-md); }
+    .public-client-label select:focus-visible, .public-qr-btn:focus-visible,
+    .public-search-clear:focus-visible, .public-faq-item summary:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+    .public-faq-item summary :deep(svg) { transition: transform var(--duration-base) var(--ease-out); flex-shrink: 0; }
+    .public-faq-item[open] summary :deep(svg) { transform: rotate(180deg); }
+    .public-faq-item p { max-width: 72ch; }
+    .public-state { color: var(--text-3); }
+    .public-state p { color: var(--text-2); font-size: var(--body-size); }
+    .public-skeleton { gap: 14px; opacity: 1; }
+    .public-skeleton .sk { display: block; border-radius: var(--radius-pill); background: var(--surface-3); animation: sk-pulse 1.4s ease-in-out infinite; }
+    .sk-title { width: 46%; height: 18px; } .sk-meta { width: 64%; height: 12px; }
+    .sk-field { width: 100%; height: 44px; margin-top: auto; } .sk-actions { width: 100%; height: 44px; }
+    @keyframes sk-pulse { 50% { opacity: 0.45; } }
+    @media (prefers-reduced-motion: reduce) {
+        .public-skeleton .sk { animation: none; }
+        .public-faq-item summary :deep(svg) { transition: none; }
+        .public-qr-btn:active { transform: none; }
+    }
+    @media (max-width: 480px) {
+        .public-result-count { display: none; }
+        .public-hero-actions > :first-child { flex: 1 1 auto; }
     }
 </style>

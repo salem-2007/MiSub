@@ -50,7 +50,7 @@
 <template>
     <!-- {{ t('settings.cronTitle') }} 卡片 -->
     <div
-        class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-6 space-y-5 border border-gray-100/80 dark:border-white/10 shadow-sm transition-shadow duration-300"
+        class="bg-white/90 dark:bg-gray-900/70 misub-radius-lg p-5 space-y-5 border border-gray-100/80 dark:border-white/10 shadow-sm transition-shadow duration-300"
     >
         <div class="flex items-start justify-between gap-3">
             <div class="min-w-0 flex-1">
