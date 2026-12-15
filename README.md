@@ -1,4 +1,4 @@
-# MiSub（salem-2007 改造版）
+# MiSub
 
 > 基于 [imzyb/MiSub](https://github.com/imzyb/MiSub) 的个人改造版，部署在 Cloudflare Pages 上。中文说明即本文件，土耳其语说明见 [README-tr.md](README-tr.md)。
 
