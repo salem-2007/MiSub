@@ -1,9 +1,6 @@
 /**
  * 伪装页面渲染模块
- * 当浏览器访问订阅链接时显示的伪装页面
-/**
- * 伪装页面渲染模块
- * 当浏览器访问订阅链接时显示的伪装页面
+ * 当浏览器访问订阅链接时显示的伪装页面（简洁中性色玻璃风格，明暗自适应）
  */
 
 /**
@@ -22,182 +19,119 @@ export function renderDisguisePage(disguiseConfig) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
     <title>404 Not Found</title>
     <style>
         :root {
-            --bg-gradient: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            --glass-bg: rgba(255, 255, 255, 0.1);
-            --glass-border: rgba(255, 255, 255, 0.2);
-            --text-color: #ffffff;
+            --bg: #f4f4f6;
+            --card-bg: rgba(255, 255, 255, 0.72);
+            --card-border: rgba(20, 20, 30, 0.08);
+            --text: #17171c;
+            --text-2: #5c5c66;
+            --btn-bg: #17171c;
+            --btn-text: #ffffff;
+            --glow: rgba(120, 120, 140, 0.18);
         }
-
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #0c0c10;
+                --card-bg: rgba(28, 28, 35, 0.62);
+                --card-border: rgba(255, 255, 255, 0.1);
+                --text: #f5f5f7;
+                --text-2: #a1a1ab;
+                --btn-bg: #f5f5f7;
+                --btn-text: #17171c;
+                --glow: rgba(160, 160, 180, 0.14);
+            }
         }
-
-        html,
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; max-width: 100%; overflow: hidden; }
         body {
-            width: 100%;
-            max-width: 100%;
-            overflow: hidden;
-        }
-
-        body {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: var(--bg-gradient);
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+            background: var(--bg);
             min-height: 100vh;
             min-height: 100dvh;
             display: flex;
             align-items: center;
             justify-content: center;
-            /* 让绝对定位的环境光斑以 body 为包含块，避免其撑宽文档造成移动端缩放/偏移 */
             position: relative;
-            color: var(--text-color);
+            color: var(--text);
+            padding: 16px;
         }
-
-        .container {
-            text-align: center;
-            position: relative;
-            z-index: 10;
-            padding: 2rem;
-            max-width: 600px;
-            width: 90%;
+        .glow {
+            position: absolute;
+            border-radius: 50%;
+            filter: blur(90px);
+            background: var(--glow);
+            pointer-events: none;
         }
-
-        /* Glassmorphism Card Effect */
+        .glow-1 { top: -12%; left: -8%; width: 340px; height: 340px; }
+        .glow-2 { bottom: -16%; right: -8%; width: 420px; height: 420px; }
         .glass-card {
-            background: var(--glass-bg);
-            backdrop-filter: blur(10px);
-            -webkit-backdrop-filter: blur(10px);
-            border: 1px solid var(--glass-border);
-            border-radius: 24px;
-            padding: 4rem 2rem;
-            box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.37);
-            animation: fadeInUp 0.8s ease-out;
+            position: relative;
+            z-index: 1;
+            width: 100%;
+            max-width: 520px;
+            text-align: center;
+            background: var(--card-bg);
+            backdrop-filter: blur(20px) saturate(170%);
+            -webkit-backdrop-filter: blur(20px) saturate(170%);
+            border: 1px solid var(--card-border);
+            border-radius: 28px;
+            padding: 48px 32px;
+            animation: fadeInUp 0.5s ease-out;
         }
-
         .error-code {
-            font-size: 120px;
-            font-weight: 800;
+            font-size: clamp(64px, 16vw, 96px);
+            font-weight: 750;
+            letter-spacing: -0.04em;
             line-height: 1;
-            margin-bottom: 1rem;
-            background: linear-gradient(to bottom, #ffffff, rgba(255,255,255,0.5));
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            filter: drop-shadow(0 4px 10px rgba(0,0,0,0.2));
-            animation: float 6s ease-in-out infinite;
+            margin-bottom: 16px;
         }
-
-        h1 {
-            font-size: 2rem;
-            margin-bottom: 1rem;
-            font-weight: 600;
-            letter-spacing: 0.5px;
-        }
-
-        p {
-            font-size: 1.1rem;
-            opacity: 0.8;
-            margin-bottom: 2.5rem;
-            line-height: 1.6;
-        }
-
+        h1 { font-size: 20px; font-weight: 650; margin-bottom: 10px; }
+        p { font-size: 15px; color: var(--text-2); line-height: 1.65; margin-bottom: 28px; }
         .home-link {
             display: inline-flex;
             align-items: center;
-            padding: 14px 36px;
-            background: #ffffff;
-            color: #764ba2;
+            justify-content: center;
+            min-height: 44px;
+            padding: 12px 32px;
+            background: var(--btn-bg);
+            color: var(--btn-text);
             text-decoration: none;
-            border-radius: 50px;
+            border-radius: 999px;
             font-weight: 600;
-            font-size: 1rem;
-            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+            font-size: 15px;
+            transition: transform 0.2s ease, opacity 0.2s ease;
         }
-
-        .home-link:hover {
-            transform: translateY(-3px) scale(1.02);
-            box-shadow: 0 8px 25px rgba(0,0,0,0.3);
-            background: #f8f9fa;
-        }
-
-        .home-link:active {
-            transform: translateY(-1px);
-        }
-
-        /* Ambient Background Shapes */
-        .shape {
-            position: absolute;
-            border-radius: 50%;
-            filter: blur(80px);
-            z-index: 0;
-            opacity: 0.6;
-            animation: pulse 10s infinite alternate;
-        }
-
-        .shape-1 {
-            top: -10%;
-            left: -10%;
-            width: 300px;
-            height: 300px;
-            background: #43e97b;
-        }
-
-        .shape-2 {
-            bottom: -10%;
-            right: -10%;
-            width: 400px;
-            height: 400px;
-            background: #fa709a;
-            animation-delay: -5s;
-        }
-
-        @keyframes float {
-            0%, 100% { transform: translateY(0); }
-            50% { transform: translateY(-20px); }
-        }
-
+        .home-link:hover { opacity: 0.88; }
+        .home-link:active { transform: scale(0.97); }
         @keyframes fadeInUp {
-            from {
-                opacity: 0;
-                transform: translateY(30px);
-            }
-            to {
-                opacity: 1;
-                transform: translateY(0);
-            }
+            from { opacity: 0; transform: translateY(16px); }
+            to { opacity: 1; transform: translateY(0); }
         }
-
-        @keyframes pulse {
-            0% { transform: scale(1); opacity: 0.4; }
-            100% { transform: scale(1.2); opacity: 0.7; }
+        @media (max-width: 560px) {
+            .glass-card { padding: 36px 20px; }
+            .home-link { width: 100%; }
         }
-
-        @media (max-width: 768px) {
-            .error-code { font-size: 80px; }
-            h1 { font-size: 1.5rem; }
-            .glass-card { padding: 3rem 1.5rem; }
+        @media (prefers-reduced-motion: reduce) {
+            .glass-card { animation: none; }
+            .home-link { transition: none; }
         }
     </style>
 </head>
 <body>
-    <div class="shape shape-1"></div>
-    <div class="shape shape-2"></div>
-    
-    <div class="container">
-        <div class="glass-card">
-            <div class="error-code">404</div>
-            <h1>页面未找到</h1>
-            <p>抱歉，您访问的页面不存在或已被移除。<br>仿佛进入了数字荒原。</p>
-            ${homeLink}
-        </div>
-    </div>
+    <div class="glow glow-1"></div>
+    <div class="glow glow-2"></div>
+    <main class="glass-card">
+        <div class="error-code">404</div>
+        <h1>页面未找到</h1>
+        <p>您访问的页面不存在或已被移除。<br>检查链接是否完整，或返回首页重新进入。</p>
+        ${homeLink}
+    </main>
 </body>
 </html>
-    `;
+`;
 
     return new Response(html, {
         status: 404,

@@ -74,6 +74,19 @@ export function migrateSettings(input) {
         apiKey: typeof aiOps.apiKey === 'string' ? aiOps.apiKey : '',
         model: typeof aiOps.model === 'string' ? aiOps.model : '',
     };
+    const githubOAuth =
+        settings.githubOAuth &&
+        typeof settings.githubOAuth === 'object' &&
+        !Array.isArray(settings.githubOAuth)
+            ? settings.githubOAuth
+            : {};
+    settings.githubOAuth = {
+        clientId: typeof githubOAuth.clientId === 'string' ? githubOAuth.clientId : '',
+        clientSecret:
+            typeof githubOAuth.clientSecret === 'string' ? githubOAuth.clientSecret : '',
+        allowedUsers:
+            typeof githubOAuth.allowedUsers === 'string' ? githubOAuth.allowedUsers : '',
+    };
     return { settings, migrated, fromVersion };
 }
 

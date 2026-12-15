@@ -249,6 +249,9 @@
                                 {{ t('settings.publicPageAccessTitle') }}
                             </label>
                             <p class="field-hint">{{ t('settings.publicPageAccessDesc') }}</p>
+                            <RouterLink to="/explore">
+                                <GlassButton icon="globe">{{ t('shell.openPublicPage') }}</GlassButton>
+                            </RouterLink>
                         </section>
                         <HomeSettings :settings="settings" />
                         <CustomPageSettings :settings="settings" />

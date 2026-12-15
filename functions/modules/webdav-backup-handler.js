@@ -101,6 +101,8 @@ function sanitizeRuntimeSecrets(settings = {}) {
     delete sanitized.lastBackupFile;
     // AI 运维 key 与 TG 推送凭据不进备份
     if (sanitized.aiOps) sanitized.aiOps = { ...sanitized.aiOps, apiKey: '' };
+    if (sanitized.githubOAuth)
+        sanitized.githubOAuth = { ...sanitized.githubOAuth, clientSecret: '' };
     if (sanitized.telegram_push_config) {
         sanitized.telegram_push_config = {
             ...sanitized.telegram_push_config,

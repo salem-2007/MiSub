@@ -213,6 +213,14 @@
                     <button v-if="isDirty" type="button" class="admin-discard-btn" @click="handleDiscard">
                         {{ t('shell.discard') }}
                     </button>
+                    <RouterLink
+                        to="/explore"
+                        class="admin-icon-btn"
+                        :aria-label="t('shell.publicPage')"
+                        :title="t('shell.publicPage')"
+                    >
+                        <GlassIcon name="external" :size="19" />
+                    </RouterLink>
                     <GlassMenu :items="themeItems" :label="t('shell.theme')" @select="onThemeSelect">
                         <template #trigger>
                             <GlassIcon
@@ -287,6 +295,9 @@
                 </button>
                 <button type="button" class="admin-more-item" @click="goMore('/data')">
                     <GlassIcon name="data" :size="19" /><span>{{ t('shell.data') }}</span>
+                </button>
+                <button type="button" class="admin-more-item" @click="goMore('/explore')">
+                    <GlassIcon name="globe" :size="19" /><span>{{ t('shell.publicPage') }}</span>
                 </button>
                 <p class="admin-more-group">{{ t('shell.settings') }}</p>
                 <button

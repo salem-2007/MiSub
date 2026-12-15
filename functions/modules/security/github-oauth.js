@@ -21,23 +21,64 @@ import { getSessionVersion, createSessionToken, buildSessionCookie } from './ses
 const STATE_COOKIE_NAME = 'misub_oauth_state';
 const STATE_TTL_MS = 10 * 60 * 1000;
 
-export function parseGithubAllowedUsers(env) {
-    return String(env?.GITHUB_ALLOWED_USERS || '')
-        .split(',')
+export function parseGithubAllowedUsers(raw) {
+    const value = typeof raw === 'string' ? raw : raw?.GITHUB_ALLOWED_USERS;
+    return String(value || '')
+        .split(/[,，\s]+/)
         .map((item) => item.trim())
         .filter(Boolean);
 }
 
-export function isGithubOAuthConfigured(env) {
-    return Boolean(
-        String(env?.GITHUB_CLIENT_ID || '').trim() &&
-        String(env?.GITHUB_CLIENT_SECRET || '').trim() &&
-        parseGithubAllowedUsers(env).length > 0
-    );
+function configFromEnv(env) {
+    return {
+        clientId: String(env?.GITHUB_CLIENT_ID || '').trim(),
+        clientSecret: String(env?.GITHUB_CLIENT_SECRET || '').trim(),
+        allowedUsers: parseGithubAllowedUsers(env),
+        source: 'env',
+    };
 }
 
-export function handleAuthProviders(env) {
-    const github = isGithubOAuthConfigured(env);
+function configFromSettings(settings) {
+    const gh = settings?.githubOAuth || {};
+    return {
+        clientId: String(gh.clientId || '').trim(),
+        clientSecret: String(gh.clientSecret || '').trim(),
+        allowedUsers: parseGithubAllowedUsers(gh.allowedUsers),
+        source: 'settings',
+    };
+}
+
+function isComplete(config) {
+    return Boolean(config.clientId && config.clientSecret && config.allowedUsers.length > 0);
+}
+
+/** 环境变量优先于设置页配置；任一来源三件套齐全才启用。 */
+export function resolveGithubOAuthConfig(env, settings) {
+    const fromEnv = configFromEnv(env);
+    if (isComplete(fromEnv)) return fromEnv;
+    const fromSettings = configFromSettings(settings);
+    if (isComplete(fromSettings)) return fromSettings;
+    return { ...fromEnv, source: 'none' };
+}
+
+export async function loadGithubOAuthConfig(env) {
+    const fromEnv = configFromEnv(env);
+    if (isComplete(fromEnv)) return fromEnv;
+    try {
+        const { SettingsCache } = await import('../../storage-adapter.js');
+        const settings = (await SettingsCache.get(env)) || {};
+        return resolveGithubOAuthConfig(env, settings);
+    } catch (_) {
+        return { ...fromEnv, source: 'none' };
+    }
+}
+
+export function isGithubOAuthConfigured(env, settings) {
+    return resolveGithubOAuthConfig(env, settings).source !== 'none';
+}
+
+export async function handleAuthProviders(env) {
+    const github = (await loadGithubOAuthConfig(env)).source !== 'none';
     return createJsonResponse({
         success: true,
         providers: { password: true, github },
@@ -60,7 +101,8 @@ function buildStateCookie(value, requestUrl, maxAgeSeconds) {
 }
 
 export async function handleGithubOAuthStart(request, env) {
-    if (!isGithubOAuthConfigured(env)) return oauthNotConfiguredResponse();
+    const config = await loadGithubOAuthConfig(env);
+    if (config.source === 'none') return oauthNotConfiguredResponse();
     const url = new URL(request.url);
     const secret = await getCookieSecret(env);
     const nonce = randomTokenHex(16);
@@ -69,7 +111,7 @@ export async function handleGithubOAuthStart(request, env) {
     const state = `${statePayload}.${await hmacSignHex(secret, `oauth-state:${statePayload}`)}`;
 
     const authorizeUrl = new URL('https://github.com/login/oauth/authorize');
-    authorizeUrl.searchParams.set('client_id', String(env.GITHUB_CLIENT_ID).trim());
+    authorizeUrl.searchParams.set('client_id', config.clientId);
     authorizeUrl.searchParams.set('redirect_uri', `${url.origin}/api/auth/github/callback`);
     authorizeUrl.searchParams.set('scope', 'read:user');
     authorizeUrl.searchParams.set('state', state);
@@ -114,8 +156,8 @@ async function verifyState(request, env, stateParam) {
     return hmacVerifyHex(secret, `oauth-state:${nonce}.${expiresAtRaw}`, signature);
 }
 
-function isAllowedGithubUser(env, user) {
-    const allowed = parseGithubAllowedUsers(env);
+function isAllowedGithubUser(config, user) {
+    const allowed = config.allowedUsers;
     const login = String(user?.login || '').toLowerCase();
     const id = user?.id !== undefined && user?.id !== null ? String(user.id) : '';
     return allowed.some((entry) => {
@@ -138,7 +180,8 @@ async function resolveLoginPath(env) {
 }
 
 export async function handleGithubOAuthCallback(request, env) {
-    if (!isGithubOAuthConfigured(env)) return oauthNotConfiguredResponse();
+    const config = await loadGithubOAuthConfig(env);
+    if (config.source === 'none') return oauthNotConfiguredResponse();
     const url = new URL(request.url);
     const clearStateCookie = buildStateCookie('', request.url, 0);
     const fail = async () => {
@@ -162,8 +205,8 @@ export async function handleGithubOAuthCallback(request, env) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify({
-                client_id: String(env.GITHUB_CLIENT_ID).trim(),
-                client_secret: String(env.GITHUB_CLIENT_SECRET).trim(),
+                client_id: config.clientId,
+                client_secret: config.clientSecret,
                 code,
                 redirect_uri: `${url.origin}/api/auth/github/callback`,
             }),
@@ -182,7 +225,7 @@ export async function handleGithubOAuthCallback(request, env) {
         });
         if (!userResponse.ok) return fail();
         const user = await userResponse.json().catch(() => null);
-        if (!user || !isAllowedGithubUser(env, user)) return fail();
+        if (!user || !isAllowedGithubUser(config, user)) return fail();
 
         const secret = await getCookieSecret(env);
         const version = await getSessionVersion(env);

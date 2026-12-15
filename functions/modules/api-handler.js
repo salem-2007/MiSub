@@ -57,7 +57,7 @@ import {
     migrateCollectionItems,
     getDefaultTokenStatus,
 } from './security/settings-schema.js';
-import { isGithubOAuthConfigured } from './security/github-oauth.js';
+import { resolveGithubOAuthConfig } from './security/github-oauth.js';
 
 const PROFILE_DOWNLOAD_COUNT_PREFIX = 'misub_profile_download_count_';
 
@@ -87,7 +87,8 @@ export async function buildSecurityStatus(env, settings = {}) {
         defaultTokens,
         hasDefaultToken: defaultTokens.hasDefaultToken,
         allowPrivateSubscriptionUrls: merged.allowPrivateSubscriptionUrls === true,
-        githubOAuthEnabled: isGithubOAuthConfigured(env),
+        githubOAuthEnabled: resolveGithubOAuthConfig(env, merged).source !== 'none',
+        githubOAuthSource: resolveGithubOAuthConfig(env, merged).source,
     };
 }
 
@@ -723,6 +724,17 @@ function redactSettingsForResponse(settings = {}) {
                   hasApiKey: Boolean(String(settings.aiOps.apiKey || '').trim()),
               }
             : settings.aiOps,
+        // GitHub OAuth Secret 不回显前端；hasClientSecret 供设置页显示状态
+        githubOAuth: settings.githubOAuth
+            ? {
+                  clientId: settings.githubOAuth.clientId || '',
+                  clientSecret: '',
+                  hasClientSecret: Boolean(
+                      String(settings.githubOAuth.clientSecret || '').trim()
+                  ),
+                  allowedUsers: settings.githubOAuth.allowedUsers || '',
+              }
+            : settings.githubOAuth,
     };
 }
 
@@ -906,6 +918,24 @@ export async function handleSettingsSave(request, env, context = null) {
             // hasApiKey 是服务端派生标记，不落库
             delete newSettings.aiOps.hasApiKey;
         }
+        if (newSettings.githubOAuth !== undefined) {
+            if (
+                !newSettings.githubOAuth ||
+                typeof newSettings.githubOAuth !== 'object' ||
+                Array.isArray(newSettings.githubOAuth)
+            ) {
+                return createJsonResponse({ success: false, message: 'githubOAuth 必须是对象' }, 400);
+            }
+            const { clientId, clientSecret, allowedUsers } = newSettings.githubOAuth;
+            if (
+                (clientId !== undefined && typeof clientId !== 'string') ||
+                (clientSecret !== undefined && typeof clientSecret !== 'string') ||
+                (allowedUsers !== undefined && typeof allowedUsers !== 'string')
+            ) {
+                return createJsonResponse({ success: false, message: 'githubOAuth 字段类型不正确' }, 400);
+            }
+            delete newSettings.githubOAuth.hasClientSecret;
+        }
 
         const storageAdapter = await getStorageAdapter(env);
         const oldSettings = (await storageAdapter.get(KV_KEY_SETTINGS)) || {};
@@ -916,6 +946,16 @@ export async function handleSettingsSave(request, env, context = null) {
                 newSettings.aiOps = {
                     ...newSettings.aiOps,
                     apiKey: oldSettings.aiOps.apiKey || '',
+                };
+            }
+        }
+        // githubOAuth.clientSecret 置空/缺失表示不修改
+        if (newSettings.githubOAuth && oldSettings.githubOAuth) {
+            const incomingSecret = newSettings.githubOAuth.clientSecret;
+            if (incomingSecret === '' || incomingSecret == null) {
+                newSettings.githubOAuth = {
+                    ...newSettings.githubOAuth,
+                    clientSecret: oldSettings.githubOAuth.clientSecret || '',
                 };
             }
         }
@@ -933,6 +973,7 @@ export async function handleSettingsSave(request, env, context = null) {
         delete finalSettings.capabilities;
         delete finalSettings.isDefaultPassword;
         if (finalSettings.aiOps) delete finalSettings.aiOps.hasApiKey;
+        if (finalSettings.githubOAuth) delete finalSettings.githubOAuth.hasClientSecret;
         finalSettings.allowPrivateSubscriptionUrls =
             finalSettings.allowPrivateSubscriptionUrls === true;
 

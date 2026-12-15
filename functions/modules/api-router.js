@@ -258,7 +258,7 @@ export async function handleApiRequest(request, env, context = null) {
     // 登录方式探测（公开，只回布尔，不泄露 OAuth secret/白名单）
     if (path === '/auth/providers') {
         if (request.method !== 'GET') return createErrorResponse('Method Not Allowed', 405);
-        return handleAuthProviders(env);
+        return await handleAuthProviders(env);
     }
 
     // GitHub OAuth 登录（未配置时接口返回未启用）

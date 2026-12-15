@@ -30,6 +30,8 @@ export const NAV_GROUPS = [
             },
             { id: 'profiles', labelKey: 'shell.profiles', path: '/profiles', icon: 'profiles' },
             { id: 'rules', labelKey: 'shell.rules', path: '/rules', icon: 'rules' },
+            // 公开页直达入口：侧栏/命令面板共用此配置，移动端在「更多」抽屉单列
+            { id: 'public', labelKey: 'shell.publicPage', path: '/explore', icon: 'globe' },
         ],
     },
     {

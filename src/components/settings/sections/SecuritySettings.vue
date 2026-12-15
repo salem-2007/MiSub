@@ -31,6 +31,45 @@
     const passwordError = ref('');
     const changing = ref(false);
     const githubState = ref('unknown'); // on | off | unknown
+    const githubSource = ref('');
+    const testingGithub = ref(false);
+    if (!props.settings.githubOAuth || typeof props.settings.githubOAuth !== 'object') {
+        props.settings.githubOAuth = { clientId: '', clientSecret: '', allowedUsers: '' };
+    }
+    const siteOrigin = computed(() =>
+        typeof window !== 'undefined' ? window.location.origin : ''
+    );
+    const githubCallbackUrl = computed(() => `${siteOrigin.value}/api/auth/github/callback`);
+    async function copyText(text) {
+        try {
+            await navigator.clipboard.writeText(text);
+            showToast(t('shell.core.githubCopied'), 'success');
+        } catch {
+            showToast(text);
+        }
+    }
+    async function refreshGithubState() {
+        testingGithub.value = true;
+        try {
+            const [providers, status] = await Promise.allSettled([
+                api.get('/api/auth/providers'),
+                api.get('/api/security/status'),
+            ]);
+            const payload =
+                providers.status === 'fulfilled'
+                    ? providers.value?.providers || providers.value?.data?.providers || providers.value
+                    : null;
+            const statusData =
+                status.status === 'fulfilled' ? status.value?.data || status.value : null;
+            const github = payload?.github ?? statusData?.githubOAuthEnabled;
+            githubState.value = github === true ? 'on' : github === false ? 'off' : 'unknown';
+            githubSource.value = statusData?.githubOAuthSource || '';
+        } catch {
+            githubState.value = 'unknown';
+        } finally {
+            testingGithub.value = false;
+        }
+    }
     const securityStatus = ref(props.settings.securityStatus || null);
     const loggingOutAll = ref(false);
 
@@ -62,6 +101,7 @@
             const github =
                 payload?.github ?? securityStatus.value?.githubOAuthEnabled;
             githubState.value = github === true ? 'on' : github === false ? 'off' : 'unknown';
+            githubSource.value = securityStatus.value?.githubOAuthSource || '';
         } catch {
             githubState.value = 'unknown';
         }
@@ -192,8 +232,16 @@
             </div>
         </section>
 
-        <section class="surface-card core-panel">
-            <h2><GlassIcon name="github" :size="18" /> {{ t('shell.core.githubTitle') }}</h2>
+        <section class="surface-card core-panel" id="setting-github">
+            <h2>
+                <GlassIcon name="github" :size="18" /> {{ t('shell.core.githubTitle') }}
+                <span
+                    class="tag-chip"
+                    :class="githubState === 'on' ? 'tag-chip--accent' : 'tag-chip--danger'"
+                >
+                    {{ githubState === 'on' ? t('shell.core.githubOn').split('。')[0] : githubState === 'off' ? t('shell.core.githubOff').split('。')[0] : '…' }}
+                </span>
+            </h2>
             <p class="core-sub">
                 {{
                     githubState === 'on'
@@ -202,7 +250,62 @@
                           ? t('shell.core.githubOff')
                           : t('shell.core.githubUnknown')
                 }}
+                <template v-if="githubSource === 'env'"> {{ t('shell.core.githubSourceEnv') }}</template>
+                <template v-else-if="githubSource === 'settings'"> {{ t('shell.core.githubSourceSettings') }}</template>
             </p>
+            <ol class="github-steps">
+                <li>
+                    {{ t('shell.core.githubStep1') }}
+                    <a
+                        href="https://github.com/settings/applications/new"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="github-link"
+                    >{{ t('shell.core.githubCreateApp') }} ↗</a>
+                </li>
+                <li>{{ t('shell.core.githubStep2') }}</li>
+                <li>{{ t('shell.core.githubStep3') }}</li>
+            </ol>
+            <div class="security-form">
+                <div>
+                    <label class="field-label" for="gh-homepage">{{ t('shell.core.githubHomepage') }}</label>
+                    <div class="security-token-row">
+                        <input id="gh-homepage" :value="siteOrigin" readonly class="field-input security-mono" />
+                        <GlassButton icon="copy" @click="copyText(siteOrigin)">{{ t('shell.core.githubCopy') }}</GlassButton>
+                    </div>
+                </div>
+                <div>
+                    <label class="field-label" for="gh-callback">{{ t('shell.core.githubCallback') }}</label>
+                    <div class="security-token-row">
+                        <input id="gh-callback" :value="githubCallbackUrl" readonly class="field-input security-mono" />
+                        <GlassButton icon="copy" @click="copyText(githubCallbackUrl)">{{ t('shell.core.githubCopy') }}</GlassButton>
+                    </div>
+                </div>
+                <div>
+                    <label class="field-label" for="gh-client-id">{{ t('shell.core.githubClientId') }}</label>
+                    <input id="gh-client-id" v-model="settings.githubOAuth.clientId" class="field-input security-mono" autocomplete="off" placeholder="Ov23li…" />
+                </div>
+                <div>
+                    <label class="field-label" for="gh-client-secret">{{ t('shell.core.githubClientSecret') }}</label>
+                    <input
+                        id="gh-client-secret"
+                        v-model="settings.githubOAuth.clientSecret"
+                        type="password"
+                        class="field-input security-mono"
+                        autocomplete="new-password"
+                        :placeholder="settings.githubOAuth.hasClientSecret ? t('shell.core.githubSecretSet') : t('shell.core.githubSecretEmpty')"
+                    />
+                </div>
+                <div>
+                    <label class="field-label" for="gh-allowed">{{ t('shell.core.githubAllowedUsers') }}</label>
+                    <input id="gh-allowed" v-model="settings.githubOAuth.allowedUsers" class="field-input" autocomplete="off" placeholder="salem-2007" />
+                    <p class="field-hint">{{ t('shell.core.githubAllowedHint') }}</p>
+                </div>
+            </div>
+            <p class="field-hint">{{ t('shell.core.githubEnvHint') }}</p>
+            <GlassButton icon="refresh" :loading="testingGithub" @click="refreshGithubState">
+                {{ t('shell.core.githubTest') }}
+            </GlassButton>
             <h2 class="security-subhead">
                 {{ t('shell.core.logoutAll') }}
                 <span class="tag-chip tag-chip--accent">{{ t('shell.core.immediate') }}</span>
@@ -233,4 +336,6 @@
     .security-mono { font-family: var(--font-mono); font-size: 13px; }
     .security-warn { color: var(--danger); }
     .security-subhead { margin-top: 18px; }
+    .github-steps { margin: 0 0 14px; padding-left: 20px; color: var(--text-2); font-size: var(--body-size); line-height: 1.7; }
+    .github-link { color: var(--text-1); font-weight: 650; text-underline-offset: 3px; white-space: nowrap; }
 </style>
