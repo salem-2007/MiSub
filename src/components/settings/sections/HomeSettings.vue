@@ -74,7 +74,7 @@
             </div>
         </div>
 
-        <!-- Public page extras: Star prompt / visit counter / mascot -->
+        <!-- Public page extras: Star prompt / visit counter -->
         <PublicExtrasSettings :settings="settings" />
 
         <!-- Announcement Settings -->

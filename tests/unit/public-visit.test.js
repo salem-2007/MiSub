@@ -195,7 +195,6 @@ describe('public visit counter', () => {
         expect(migrateSettings({}).settings.publicPageExtras).toEqual({
             starPromptEnabled: true,
             visitCounterEnabled: true,
-            mascotEnabled: true,
         });
         expect(
             migrateSettings({ publicPageExtras: { starPromptEnabled: false } }).settings
@@ -203,11 +202,10 @@ describe('public visit counter', () => {
         ).toEqual({
             starPromptEnabled: false,
             visitCounterEnabled: true,
-            mascotEnabled: true,
         });
         expect(
             migrateSettings({ publicPageExtras: 'junk' }).settings.publicPageExtras
-                .mascotEnabled
+                .visitCounterEnabled
         ).toBe(true);
     });
 });

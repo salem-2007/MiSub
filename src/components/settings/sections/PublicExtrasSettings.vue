@@ -14,11 +14,14 @@
     const defaultExtras = {
         starPromptEnabled: true,
         visitCounterEnabled: true,
-        mascotEnabled: true,
     };
     const ensureExtras = () => {
         if (!props.settings.publicPageExtras) {
             props.settings.publicPageExtras = { ...defaultExtras };
+        }
+        // 旧数据可能带已移除的字段，保存前剔除
+        for (const key of Object.keys(props.settings.publicPageExtras)) {
+            if (!(key in defaultExtras)) delete props.settings.publicPageExtras[key];
         }
     };
     ensureExtras();
@@ -40,11 +43,6 @@
             key: 'visitCounterEnabled',
             labelKey: 'settings.publicExtrasVisit',
             descKey: 'settings.publicExtrasVisitDesc',
-        },
-        {
-            key: 'mascotEnabled',
-            labelKey: 'settings.publicExtrasMascot',
-            descKey: 'settings.publicExtrasMascotDesc',
         },
     ];
 </script>

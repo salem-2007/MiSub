@@ -23,6 +23,49 @@ const CACHE_CONFIG = {
 // 最常见的同机并发雪崩。
 const inFlightRefreshes = new Map();
 
+/**
+ * 聚合节点缓存的世代号键（刻意不用 node_cache_ 前缀，避免被
+ * clearAllNodeCaches 的前缀清理误删）。
+ *
+ * 保存订阅/设置时旧实现要 list 全部 node_cache_* 再逐个 delete：
+ * 每个 delete 都是一次子请求，缓存 key 一多就把免费版 50 子请求/请求
+ * 的额度打满，保存接口直接 503。现在保存只写这一个世代号（1 次 put），
+ * getCache 读到世代不一致的聚合缓存直接当 miss，旧条目靠 TTL 自然过期。
+ * 单机场保护性缓存（node_cache_subscription_*）不参与世代失效：
+ * 它是上游故障时的兜底，保存时本就要求保留开启了保护的机场缓存。
+ */
+export const NODE_CACHE_GENERATION_KEY = 'misub_node_cache_generation_v1';
+
+function isAggregateNodeCacheKey(key) {
+    return (
+        typeof key === 'string' &&
+        key.startsWith(CACHE_CONFIG.KEY_PREFIX) &&
+        !isSubscriptionNodeCacheKey(key)
+    );
+}
+
+async function readNodeCacheGeneration(storageAdapter) {
+    try {
+        const value = await storageAdapter.get(NODE_CACHE_GENERATION_KEY);
+        if (value === null || value === undefined || value === '') return null;
+        // KV 存字符串、D1 存 JSON，统一成字符串比对
+        return typeof value === 'object' ? String(value.generation ?? '') || null : String(value);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 使全部聚合节点缓存失效：只写世代号，不枚举、不逐个删除。
+ * @returns {Promise<{generation: string, preserved: number}>}
+ */
+export async function invalidateNodeCaches(storageAdapter, options = {}) {
+    const generation = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    await storageAdapter.put(NODE_CACHE_GENERATION_KEY, generation);
+    const preserveKeys = Array.isArray(options?.preserveKeys) ? options.preserveKeys : [];
+    return { generation, preserved: preserveKeys.length };
+}
+
 export function runCoalescedRefresh(cacheKey, refreshFn) {
     if (!cacheKey) return refreshFn();
     const existing = inFlightRefreshes.get(cacheKey);
@@ -110,6 +153,15 @@ export async function getCache(storageAdapter, cacheKey) {
             return { data: null, status: 'miss' };
         }
 
+        // 世代失效：保存后世代号变化，旧聚合缓存一律 miss（等价于旧的
+        // 全量删除，但保存侧只花 1 次 put）。无世代号时兼容存量缓存。
+        if (isAggregateNodeCacheKey(cacheKey)) {
+            const generation = await readNodeCacheGeneration(storageAdapter);
+            if (generation && String(cached.generation ?? '') !== generation) {
+                return { data: null, status: 'miss' };
+            }
+        }
+
         const now = Date.now();
         const age = now - cached.timestamp;
 
@@ -157,22 +209,31 @@ export async function setCache(
             options && Object.prototype.hasOwnProperty.call(options, 'existing')
                 ? options.existing
                 : await storageAdapter.get(cacheKey);
+        const generation = isAggregateNodeCacheKey(cacheKey)
+            ? await readNodeCacheGeneration(storageAdapter)
+            : null;
         // 内容与开关都没变且缓存仍新鲜：跳过 KV put（并发刷新/重复刷新时
         // 避免无意义写入；KV 免费额度写次数很紧）。缓存已 stale 时仍要写，
         // 否则 timestamp 不更新、每次请求都会再触发后台刷新。
         if (
             existing &&
             existing.nodes === nodes &&
+            String(existing.generation ?? '') === String(generation ?? '') &&
             JSON.stringify(existing.flags || null) === JSON.stringify(flags || null) &&
             Date.now() - Number(existing.timestamp || 0) < CACHE_CONFIG.FRESH_TTL
         ) {
             return true;
         }
-        const existingNodeCount =
-            existing?.nodeCount ||
-            String(existing?.nodes || '')
-                .split('\n')
-                .filter((line) => line.trim()).length;
+        // 旧世代缓存已被保存失效：用户删节点后节点数变少是预期，
+        // 不能再拿它做骤降保护把新缓存挡在门外。
+        const existingIsCurrentGeneration =
+            !generation || String(existing?.generation ?? '') === generation;
+        const existingNodeCount = existingIsCurrentGeneration
+            ? existing?.nodeCount ||
+              String(existing?.nodes || '')
+                  .split('\n')
+                  .filter((line) => line.trim()).length
+            : 0;
         if (nodeCount === 0) {
             if (existingNodeCount > 0) {
                 console.warn(
@@ -193,6 +254,7 @@ export async function setCache(
             timestamp: Date.now(),
             nodeCount,
             sources,
+            ...(generation ? { generation } : {}),
             // 记录生成这份缓存时的行为开关（目前只有“流量/到期伪节点”），
             // 命中缓存时与当前设置比对，避免关掉开关后仍返回旧伪节点。
             ...(flags ? { flags } : {}),

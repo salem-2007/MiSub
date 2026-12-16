@@ -32,9 +32,96 @@ export function spoiler(value, enabled = true) {
     return enabled ? `<tg-spoiler>${text}</tg-spoiler>` : `<code>${text}</code>`;
 }
 
+/**
+ * 标题里的 Markdown 粗体转 Telegram HTML：调用方偶尔传 `**标题**`
+ * （或动态名称里带 **），HTML parse_mode 下不会渲染、会原样露出星号，
+ * 这里统一转 <b>；未闭合的 ** 也补上闭合，不留星号。
+ */
+export function normalizeCardTitle(title) {
+    let value = String(title ?? '');
+    value = value.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/__([^_]+)__/g, '<b>$1</b>');
+    if (value.includes('**')) {
+        value = value.replace(/\*\*/g, '<b>');
+        // 补闭合：<b> 比 </b> 多几个就补几个
+        const opens = (value.match(/<b>/g) || []).length;
+        const closes = (value.match(/<\/b>/g) || []).length;
+        if (opens > closes) value += '</b>'.repeat(opens - closes);
+    }
+    return value;
+}
+
+const HOST_TLDS = new Set(
+    'com net org io co cc xyz top site online cloud dev app me tv us ci info biz pro vip store fun live work world today one group link run page host zone network tech space website agency company digital solutions systems center global asia shop blog news wiki mobi tel travel club wang xin ren kim loan men party review science trade web cam date faith racing win bid stream download mom lol bar rest monster quest fit beauty autos homes garden solar energy blue red pink black white gold vip guru expert ninja rocks social media video audio photo gallery art design studio film movie music radio show tube xxx adult dating love family pet dog cat nature earth science computer software mobile game games play casino poker bet'.split(
+        ' '
+    )
+);
+const HOST_CCTLDS = new Set(
+    'hk tw jp sg kr cn uk de fr nl ca au ru in br it es se no dk fi pl cz at ch be ie nz za mx ar cl pe ve co ua tr il eg ng ke gh ma dz tn pk bd lk np mm kh vn th my id ph'.split(
+        ' '
+    )
+);
+
+function maskHost(host) {
+    const value = String(host || '');
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
+        const parts = value.split('.');
+        return `${parts[0]}.***.***.${parts[3]}`;
+    }
+    if (value.includes(':')) {
+        const parts = value.split(':').filter(Boolean);
+        return parts.length > 1 ? `${parts[0]}:***:${parts.at(-1)}` : '***';
+    }
+    const labels = value.split('.').filter(Boolean);
+    const head = (labels[0] || '').slice(0, 2);
+    return labels.length > 1 ? `${head}***.${labels.at(-1)}` : `${head}***`;
+}
+
+/**
+ * 脱敏名称里内嵌的主机名/IP（纯文本版，调用方再 esc）：
+ * 节点名常直接是 `hk01.example.com:443` 或 `橘子-1.2.3.4 香港`，
+ * 列表里服务器行已 spoiler，名称行不处理等于明文露主机。
+ * knownHosts 传该节点真实 server，单标签主机名也能命中；
+ * 通用识别覆盖 IPv4/IPv6 与域名（≥3 段，或 2 段且尾段为常见 TLD），
+ * 避免误伤 `v2.0`、`config.yaml` 这类普通点号文本。
+ */
+export function maskEmbeddedHosts(value, knownHosts = []) {
+    let text = String(value ?? '');
+    if (!text) return text;
+    // 名称里塞了完整链接时先抹掉 userinfo 凭据
+    text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, '$1***@');
+    const known = [...new Set((knownHosts || []).filter(Boolean).map(String))].sort(
+        (a, b) => b.length - a.length
+    );
+    for (const host of known) {
+        const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        text = text.replace(
+            new RegExp(`(?<![A-Za-z0-9.-])${escaped}(?![A-Za-z0-9.-])`, 'gi'),
+            maskHost(host)
+        );
+    }
+    text = text.replace(/(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])/g, (match) =>
+        match.split('.').every((n) => Number(n) <= 255) ? maskHost(match) : match
+    );
+    text = text.replace(/\[?((?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4})\]?/gi, (match, host) =>
+        match.startsWith('[') ? `[${maskHost(host)}]` : maskHost(host)
+    );
+    text = text.replace(
+        /(?<![A-Za-z0-9.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,})(?![A-Za-z0-9.-])/g,
+        (match) => {
+            const labels = match.split('.');
+            const tld = labels.at(-1).toLowerCase();
+            if (labels.length >= 3 || HOST_TLDS.has(tld) || HOST_CCTLDS.has(tld)) {
+                return maskHost(match);
+            }
+            return match;
+        }
+    );
+    return text;
+}
+
 /** 卡片：标题行 + 分隔线 + 正文 + （可选）页脚。 */
 export function card(title, body, footer = '') {
-    const parts = [`${title}\n${CARD_DIVIDER}`];
+    const parts = [`${normalizeCardTitle(title)}\n${CARD_DIVIDER}`];
     if (body) parts.push(body);
     if (footer) parts.push(`${CARD_DIVIDER}\n${footer}`);
     return parts.join('\n');

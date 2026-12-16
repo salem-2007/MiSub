@@ -210,7 +210,7 @@ describe('subscription protective node cache timestamp display', () => {
         );
     });
 
-    it('strips transient node cache metadata before saving to /api/misubs and keeps backend response metadata', async () => {
+    it('strips transient node cache metadata before saving to /api/misubs and keeps local metadata when the response omits it', async () => {
         const cachedAt = '2026-11-24T06:20:05.000Z';
         const dataStore = useDataStore();
         dataStore.hydrateFromData({
@@ -230,18 +230,21 @@ describe('subscription protective node cache timestamp display', () => {
             config: {},
         });
 
+        // 做一处真实修改才会发请求（无变化保存直接成功、不发请求）；
+        // 只有 1 条且它变了，变化占比 >80%，按增量保存规则回退全量载荷。
+        dataStore.subscriptions[0] = { ...dataStore.subscriptions[0], name: '机场B' };
+
+        // 服务端响应仍是全量，但不再带 nodeCacheUpdatedAt/nodeCacheCount
         mockApiPost.mockResolvedValue({
             success: true,
             data: {
                 misubs: [
                     {
                         id: 'sub_1',
-                        name: '机场A',
+                        name: '机场B',
                         url: 'https://example.com/sub',
                         enabled: true,
                         enableNodeCache: true,
-                        nodeCacheUpdatedAt: cachedAt,
-                        nodeCacheCount: 18,
                     },
                 ],
                 profiles: [],
@@ -256,7 +259,7 @@ describe('subscription protective node cache timestamp display', () => {
                 misubs: [
                     {
                         id: 'sub_1',
-                        name: '机场A',
+                        name: '机场B',
                         url: 'https://example.com/sub',
                         enabled: true,
                         enableNodeCache: true,
@@ -264,6 +267,7 @@ describe('subscription protective node cache timestamp display', () => {
                 ],
             })
         );
+        // 响应没带缓存元数据，本地已有的值被保留下来
         expect(dataStore.subscriptions[0].nodeCacheUpdatedAt).toBe(cachedAt);
         expect(dataStore.subscriptions[0].nodeCacheCount).toBe(18);
     });

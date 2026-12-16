@@ -133,11 +133,10 @@ export const DEFAULT_SETTINGS = {
         enabled: true,
         allowAnonymous: true,
     },
-    // 公开页附加功能：复制后 Star 弹窗 / 访问地区与人数计数 / 龙娘看板娘（默认全开）
+    // 公开页附加功能：复制后 Star 弹窗 / 访问地区与人数计数（默认全开）
     publicPageExtras: {
         starPromptEnabled: true,
         visitCounterEnabled: true,
-        mascotEnabled: true,
     },
     webdavBackup: {
         enabled: false,

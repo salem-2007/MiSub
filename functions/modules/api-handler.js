@@ -23,7 +23,7 @@ import {
     createUnauthorizedResponse,
 } from './auth-middleware.js';
 import { sendTgNotification, checkAndNotify } from './notifications.js';
-import { clearAllNodeCaches } from '../services/node-cache-service.js';
+import { invalidateNodeCaches } from '../services/node-cache-service.js';
 import {
     buildSubscriptionNodeCacheKey,
     readSubscriptionNodeCache,
@@ -242,85 +242,149 @@ async function getStorageAdapter(env) {
     return StorageFactory.createAdapter(env, storageType);
 }
 
-function isSimpleArrayDiff(diff) {
-    if (!diff || typeof diff !== 'object') return false;
-    const allowedKeys = ['added', 'updated', 'removed'];
-    if (!Object.keys(diff).every((key) => allowedKeys.includes(key))) return false;
-    return ['added', 'updated', 'removed'].every((key) => Array.isArray(diff[key] || []));
+/**
+ * 稳定序列化（键序无关）：条目经前端往返/TG 写入后键序可能不同，
+ * 直接 JSON.stringify 比较会把没变的 193 个手动节点全判为已修改，
+ * 然后逐条写回把子请求额度打满（保存 503 的主因之一）。
+ */
+function stableStringify(value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+    if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+    const keys = Object.keys(value)
+        .filter((key) => value[key] !== undefined)
+        .sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
 }
 
-async function applyRowLevelDiff(storageAdapter, type, diff) {
-    const isProfile = type === 'profiles';
-    const putItem = isProfile
-        ? storageAdapter.putProfile?.bind(storageAdapter)
-        : storageAdapter.putSubscription?.bind(storageAdapter);
-    const deleteItem = isProfile
-        ? storageAdapter.deleteProfileById?.bind(storageAdapter)
-        : storageAdapter.deleteSubscriptionById?.bind(storageAdapter);
+// 服务端运行时字段：不是用户编辑内容，变化不触发保存写，
+// 保存时以库里最新值为准，避免前端旧快照覆盖刚刷新的流量/节点数。
+const SUB_RUNTIME_FIELDS = [
+    'nodeCount',
+    'userInfo',
+    'lastUpdate',
+    'lastError',
+    'lastGoodNodeCount',
+    'detectedName',
+    'lastNotifiedExpire',
+    'lastNotifiedTraffic',
+];
 
-    if (!putItem || !deleteItem || !isSimpleArrayDiff(diff)) {
-        return false;
+function comparableItem(type, item) {
+    if (!item || typeof item !== 'object') return item;
+    const copy = { ...item };
+    if (type === 'profiles') {
+        // 下载计数有独立计数键，profile 里的 downloadCount 只是展示镜像
+        delete copy.downloadCount;
+    } else {
+        for (const field of SUB_RUNTIME_FIELDS) delete copy[field];
+        delete copy.nodeCacheUpdatedAt;
+        delete copy.nodeCacheCount;
     }
-
-    // KV 模式下不支持行级 Diff，必须使用全量覆盖以保证原子性
-    if (storageAdapter.type === STORAGE_TYPES.KV) {
-        return false;
-    }
-
-    const { added = [], updated = [], removed = [] } = diff;
-
-    await Promise.all([
-        ...added.map((item) => putItem(item)),
-        ...updated.map((item) => putItem(item)),
-        ...removed.map((id) => deleteItem(id)),
-    ]);
-
-    return true;
+    return copy;
 }
 
-async function syncCollectionRowLevel(storageAdapter, type, finalItems) {
+function normalizeCollectionForSave(type, items) {
+    if (!Array.isArray(items)) return items;
+    if (type === 'profiles') {
+        return migrateCollectionItems(items).items.map((profile, index) => ({
+            ...normalizeProfile(profile),
+            sortIndex: index,
+        }));
+    }
+    return migrateCollectionItems(items).items.map((sub, index) => ({
+        ...stripTransientSubscriptionFields(sub),
+        sortIndex: index,
+    }));
+}
+
+/**
+ * 只持久化真正变化的条目。
+ * - D1：变化行走 db.batch（一批一次子请求），删除同理；
+ * - KV：集合未变跳过整表 put（省写额度与大 payload 序列化），
+ *   变了才整表写（KV 无行级写，保持原子性）；
+ * - 无基线（读失败）时退回全量写，保证不丢数据。
+ * @returns {Promise<{changed:boolean, changedIds:Set<string>, removedIds:string[]}>}
+ */
+async function persistCollection(storageAdapter, type, currentItems, finalItems) {
     const isProfile = type === 'profiles';
-    const getAll = isProfile
-        ? storageAdapter.getAllProfiles?.bind(storageAdapter)
-        : storageAdapter.getAllSubscriptions?.bind(storageAdapter);
-    const putItem = isProfile
-        ? storageAdapter.putProfile?.bind(storageAdapter)
-        : storageAdapter.putSubscription?.bind(storageAdapter);
-    const deleteItem = isProfile
-        ? storageAdapter.deleteProfileById?.bind(storageAdapter)
-        : storageAdapter.deleteSubscriptionById?.bind(storageAdapter);
+    const table = isProfile ? 'profiles' : 'subscriptions';
+    const kvKey = isProfile ? KV_KEY_PROFILES : KV_KEY_SUBS;
 
-    if (!getAll || !putItem || !deleteItem || !Array.isArray(finalItems)) {
-        return false;
+    if (!Array.isArray(currentItems)) {
+        if (storageAdapter.type !== STORAGE_TYPES.KV && storageAdapter.putItemsBatch) {
+            await storageAdapter.putItemsBatch(table, finalItems);
+        } else {
+            await storageAdapter.put(kvKey, finalItems);
+        }
+        return {
+            changed: true,
+            changedIds: new Set(finalItems.map((item) => item.id)),
+            removedIds: [],
+        };
     }
 
-    // KV 模式下不支持行级同步，必须使用全量覆盖以保证原子性
-    if (storageAdapter.type === STORAGE_TYPES.KV) {
-        return false;
-    }
-
-    const currentItems = await getAll();
-    const currentMap = new Map(currentItems.map((item) => [item.id, item]));
+    const currentNormalized = normalizeCollectionForSave(type, currentItems);
+    const currentMap = new Map(currentNormalized.map((item) => [item.id, item]));
     const finalMap = new Map(finalItems.map((item) => [item.id, item]));
 
-    const puts = [];
-    const deletes = [];
-
+    const changedItems = [];
+    const changedIds = new Set();
     for (const item of finalItems) {
         const existing = currentMap.get(item.id);
-        if (!existing || JSON.stringify(existing) !== JSON.stringify(item)) {
-            puts.push(putItem(item));
+        if (
+            !existing ||
+            stableStringify(comparableItem(type, existing)) !==
+                stableStringify(comparableItem(type, item))
+        ) {
+            changedIds.add(item.id);
+            if (!isProfile && existing) {
+                // 运行时字段以库里最新为准，不被前端旧快照覆盖
+                const merged = { ...item };
+                for (const field of SUB_RUNTIME_FIELDS) {
+                    if (existing[field] !== undefined) merged[field] = existing[field];
+                }
+                changedItems.push(merged);
+            } else {
+                changedItems.push(item);
+            }
+        }
+    }
+    const removedIds = currentNormalized
+        .filter((item) => item.id && !finalMap.has(item.id))
+        .map((item) => item.id);
+
+    const changed = changedItems.length > 0 || removedIds.length > 0;
+    if (!changed) {
+        return { changed: false, changedIds, removedIds };
+    }
+
+    if (storageAdapter.type === STORAGE_TYPES.KV) {
+        await storageAdapter.put(kvKey, finalItems);
+    } else if (storageAdapter.putItemsBatch && storageAdapter.deleteItemsBatch) {
+        await storageAdapter.putItemsBatch(table, changedItems);
+        await storageAdapter.deleteItemsBatch(table, removedIds);
+    } else {
+        // 无 batch 的适配器（测试 mock/旧实现）：只写变化行，限并发 8
+        const putItem = isProfile
+            ? storageAdapter.putProfile?.bind(storageAdapter)
+            : storageAdapter.putSubscription?.bind(storageAdapter);
+        const deleteItem = isProfile
+            ? storageAdapter.deleteProfileById?.bind(storageAdapter)
+            : storageAdapter.deleteSubscriptionById?.bind(storageAdapter);
+        if (!putItem || !deleteItem) {
+            await storageAdapter.put(kvKey, finalItems);
+        } else {
+            const tasks = [
+                ...changedItems.map((item) => () => putItem(item)),
+                ...removedIds.map((id) => () => deleteItem(id)),
+            ];
+            for (let i = 0; i < tasks.length; i += 8) {
+                await Promise.all(tasks.slice(i, i + 8).map((task) => task()));
+            }
         }
     }
 
-    for (const existing of currentItems) {
-        if (!finalMap.has(existing.id)) {
-            deletes.push(deleteItem(existing.id));
-        }
-    }
-
-    await Promise.all([...puts, ...deletes]);
-    return true;
+    return { changed: true, changedIds, removedIds };
 }
 
 /**
@@ -446,9 +510,8 @@ import { applyPatch } from './patch-utils.js';
  * @param {Object} env - Cloudflare环境对象
  * @returns {Promise<Response>} HTTP响应
  */
-export async function handleMisubsSave(request, env) {
+export async function handleMisubsSave(request, env, context = null) {
     try {
-        // 步骤1: 解析请求体
         let requestData;
         try {
             requestData = await readJsonWithLimit(request, JSON_BODY_LIMITS.large);
@@ -466,63 +529,83 @@ export async function handleMisubsSave(request, env) {
             );
         }
 
-        const { misubs, profiles, diff } = requestData;
+        const { misubs, profiles, diff } = requestData || {};
         const storageAdapter = await getStorageAdapter(env);
+
+        // 基线只读一次：diff 应用、别名存量豁免、变化检测共用。
+        // 旧实现全量保存时还要再读一遍 profiles、保存后 list+逐个删
+        // 全部节点缓存、再逐个回读保护缓存拼响应，子请求与 CPU 都随
+        // 节点数线性膨胀（193 手动节点时保存持续 503）。
+        const loadCollection = async (type) => {
+            try {
+                const getter =
+                    type === 'profiles'
+                        ? storageAdapter.getAllProfiles
+                        : storageAdapter.getAllSubscriptions;
+                if (typeof getter === 'function') {
+                    const items = await getter.call(storageAdapter);
+                    return Array.isArray(items) ? items : [];
+                }
+                const raw = await storageAdapter.get(
+                    type === 'profiles' ? KV_KEY_PROFILES : KV_KEY_SUBS
+                );
+                return Array.isArray(raw) ? raw : [];
+            } catch (error) {
+                console.warn(`[API /misubs] Failed to load ${type} baseline:`, error);
+                return null;
+            }
+        };
+        const [currentMisubs, currentProfiles] = await Promise.all([
+            loadCollection('subscriptions'),
+            loadCollection('profiles'),
+        ]);
 
         let finalMisubs = misubs;
         let finalProfiles = profiles;
-        // 校验存量豁免需要「已落库的列表」做基线，diff 分支顺带读取一次
-        let previousProfiles = null;
 
-        // 步骤1.5: 检查是否为 Diff 模式
         if (diff) {
             console.info('[API] Processing Diff Patch...');
-            // 获取当前数据
-            const [currentMisubs, currentProfiles] = await Promise.all([
-                typeof storageAdapter.getAllSubscriptions === 'function'
-                    ? storageAdapter.getAllSubscriptions()
-                    : storageAdapter.get(KV_KEY_SUBS).then((res) => res || []),
-                typeof storageAdapter.getAllProfiles === 'function'
-                    ? storageAdapter.getAllProfiles()
-                    : storageAdapter.get(KV_KEY_PROFILES).then((res) => res || []),
-            ]);
-
-            // 应用补丁
-            if (diff.subscriptions) {
-                finalMisubs = applyPatch(currentMisubs, diff.subscriptions);
-            } else {
-                finalMisubs = currentMisubs; // 无变动
+            if (!Array.isArray(currentMisubs) || !Array.isArray(currentProfiles)) {
+                return createJsonResponse(
+                    { success: false, message: '增量更新基线读取失败，请刷新后重试' },
+                    503
+                );
             }
-
-            previousProfiles = currentProfiles;
-            if (diff.profiles) {
-                finalProfiles = applyPatch(currentProfiles, diff.profiles);
-            } else {
-                finalProfiles = currentProfiles; // 无变动
-            }
+            finalMisubs = diff.subscriptions
+                ? applyPatch(currentMisubs, diff.subscriptions)
+                : currentMisubs;
+            finalProfiles = diff.profiles
+                ? applyPatch(currentProfiles, diff.profiles)
+                : currentProfiles;
+            // diff 本身不携带顺序，order 是当前完整 id 顺序（重排也走 diff）
+            const applyOrder = (items, order) => {
+                if (!Array.isArray(order) || order.length === 0) return items;
+                const byId = new Map(items.map((item) => [item.id, item]));
+                const ordered = [];
+                for (const id of order) {
+                    if (byId.has(id)) {
+                        ordered.push(byId.get(id));
+                        byId.delete(id);
+                    }
+                }
+                return [...ordered, ...byId.values()];
+            };
+            finalMisubs = applyOrder(finalMisubs, diff.order?.subscriptions);
+            finalProfiles = applyOrder(finalProfiles, diff.order?.profiles);
 
             if (!Array.isArray(finalMisubs) || !Array.isArray(finalProfiles)) {
                 return createJsonResponse(
-                    {
-                        success: false,
-                        message: '增量更新结果格式错误，请检查补丁数据',
-                    },
+                    { success: false, message: '增量更新结果格式错误，请检查补丁数据' },
                     400
                 );
             }
         } else {
-            // 步骤2: 验证必需字段 (仅在非Diff模式下)
             if (typeof misubs === 'undefined' || typeof profiles === 'undefined') {
                 return createJsonResponse(
-                    {
-                        success: false,
-                        message: '请求体中缺少 misubs 或 profiles 字段',
-                    },
+                    { success: false, message: '请求体中缺少 misubs 或 profiles 字段' },
                     400
                 );
             }
-
-            // 步骤3: 验证数据类型
             if (
                 (Array.isArray(misubs) &&
                     misubs.some(
@@ -540,176 +623,45 @@ export async function handleMisubsSave(request, env) {
             }
             if (!Array.isArray(misubs) || !Array.isArray(profiles)) {
                 return createJsonResponse(
-                    {
-                        success: false,
-                        message: 'misubs 和 profiles 必须是数组格式',
-                    },
+                    { success: false, message: 'misubs 和 profiles 必须是数组格式' },
                     400
                 );
             }
         }
 
-        if (Array.isArray(finalProfiles)) {
-            finalProfiles = migrateCollectionItems(finalProfiles).items.map((p, index) => ({
-                ...normalizeProfile(p),
-                sortIndex: index,
-            }));
-
-            // [Fix] Sync sortIndex back to diff for correct row-level persistence
-            if (diff?.profiles) {
-                const profileMap = new Map(finalProfiles.map((p) => [p.id, p]));
-                if (diff.profiles.added)
-                    diff.profiles.added = diff.profiles.added.map((p) => ({
-                        ...p,
-                        sortIndex: profileMap.get(p.id)?.sortIndex,
-                    }));
-                if (diff.profiles.updated)
-                    diff.profiles.updated = diff.profiles.updated.map((p) => ({
-                        ...p,
-                        sortIndex: profileMap.get(p.id)?.sortIndex,
-                    }));
-            }
+        finalProfiles = normalizeCollectionForSave('profiles', finalProfiles);
+        normalizeProfileAliases(finalProfiles);
+        const settings = (await SettingsCache.get(env).catch(() => null)) || defaultSettings;
+        const aliasCheck = validateProfileAliases(finalProfiles, {
+            mytoken: settings.mytoken,
+            profileToken: settings.profileToken,
+            previousProfiles: currentProfiles,
+        });
+        if (!aliasCheck.ok) {
+            return createJsonResponse(
+                {
+                    success: false,
+                    code: aliasCheck.code,
+                    message:
+                        aliasCheck.code === 'profile_alias_conflict'
+                            ? `订阅 ID "${aliasCheck.alias}" 已被占用`
+                            : aliasCheck.code === 'profile_alias_reserved'
+                              ? `订阅 ID "${aliasCheck.alias}" 为系统保留值`
+                              : `订阅 ID "${aliasCheck.alias}" 不合法：仅允许小写字母、数字、- 和 _，长度 2-${aliasCheck.field === 'linkId' ? 64 : 32}`,
+                },
+                400
+            );
         }
+        finalMisubs = normalizeCollectionForSave('subscriptions', finalMisubs);
 
-        if (Array.isArray(finalProfiles)) {
-            // [新增] 「订阅 ID」统一校验：字符集、长度、全局唯一、保留字
-            // 存量豁免：customId 早期没有长度限制，库里可能留着超长历史值。
-            // 校验覆盖整个列表，若不豁免，一条历史值会让用户保存任何改动都失败。
-            normalizeProfileAliases(finalProfiles);
-            // 全量保存（非 diff）同样需要基线，否则存量豁免不生效
-            if (!Array.isArray(previousProfiles)) {
-                previousProfiles = await Promise.resolve(
-                    typeof storageAdapter.getAllProfiles === 'function'
-                        ? storageAdapter.getAllProfiles()
-                        : storageAdapter.get(KV_KEY_PROFILES)
-                ).catch((error) => {
-                    console.warn('[API /misubs] Failed to load profiles baseline:', error);
-                    return null;
-                });
-            }
-            const aliasSettings = (await SettingsCache.get(env).catch(() => null)) || {};
-            const aliasCheck = validateProfileAliases(finalProfiles, {
-                mytoken: aliasSettings.mytoken,
-                profileToken: aliasSettings.profileToken,
-                previousProfiles,
-            });
-            if (!aliasCheck.ok) {
-                return createJsonResponse(
-                    {
-                        success: false,
-                        code: aliasCheck.code,
-                        message:
-                            aliasCheck.code === 'profile_alias_conflict'
-                                ? `订阅 ID "${aliasCheck.alias}" 已被占用`
-                                : aliasCheck.code === 'profile_alias_reserved'
-                                  ? `订阅 ID "${aliasCheck.alias}" 为系统保留值`
-                                  : `订阅 ID "${aliasCheck.alias}" 不合法：仅允许小写字母、数字、- 和 _，长度 2-${aliasCheck.field === 'linkId' ? 64 : 32}`,
-                    },
-                    400
-                );
-            }
-        }
-
-        if (Array.isArray(finalMisubs)) {
-            finalMisubs = migrateCollectionItems(finalMisubs).items.map((s, index) => ({
-                ...stripTransientSubscriptionFields(s),
-                sortIndex: index,
-            }));
-
-            // [Fix] Sync sortIndex back to diff for correct row-level persistence
-            if (diff?.subscriptions) {
-                const subMap = new Map(finalMisubs.map((s) => [s.id, s]));
-                if (diff.subscriptions.added)
-                    diff.subscriptions.added = diff.subscriptions.added.map((s) => ({
-                        ...stripTransientSubscriptionFields(s),
-                        sortIndex: subMap.get(s.id)?.sortIndex,
-                    }));
-                if (diff.subscriptions.updated)
-                    diff.subscriptions.updated = diff.subscriptions.updated.map((s) => ({
-                        ...stripTransientSubscriptionFields(s),
-                        sortIndex: subMap.get(s.id)?.sortIndex,
-                    }));
-            }
-        }
-
-        // 步骤4: 获取设置（带错误处理）
-        let settings;
+        // 只写变化：D1 批量行写 / KV 未变跳过整表 put
+        let subsResult;
+        let profilesResult;
         try {
-            settings = (await storageAdapter.get(KV_KEY_SETTINGS)) || defaultSettings;
-        } catch (settingsError) {
-            settings = defaultSettings; // 使用默认设置继续
-        }
-
-        // 步骤5: 处理通知（非阻塞，错误不影响保存）
-        // 仅在有订阅数据时处理
-        if (finalMisubs && finalMisubs.length > 0) {
-            try {
-                const notificationPromises = finalMisubs
-                    .filter((sub) => sub?.enabled && sub.url && sub.url.startsWith('http'))
-                    .map((sub) =>
-                        checkAndNotify(sub, settings, env).catch((notifyError) => {
-                            console.warn(
-                                '[API] Notification failed for subscription:',
-                                sub?.name || sub?.url,
-                                notifyError
-                            );
-                        })
-                    );
-
-                // 并行处理通知，但不等待完成
-                Promise.all(notificationPromises).catch((e) => {
-                    console.warn('[API] Notification batch error:', e);
-                });
-            } catch (notificationError) {
-                console.warn('[API] Notification system error:', notificationError);
-            }
-        }
-
-        // 步骤6: 保存数据到存储（使用存储适配器）
-        try {
-            if (diff) {
-                const [subsHandled, profilesHandled] = await Promise.all([
-                    diff.subscriptions
-                        ? applyRowLevelDiff(storageAdapter, 'subscriptions', diff.subscriptions)
-                        : false,
-                    diff.profiles
-                        ? applyRowLevelDiff(storageAdapter, 'profiles', diff.profiles)
-                        : false,
-                ]);
-
-                const saveTasks = [];
-                if (!subsHandled) saveTasks.push(storageAdapter.put(KV_KEY_SUBS, finalMisubs));
-                if (!profilesHandled)
-                    saveTasks.push(storageAdapter.put(KV_KEY_PROFILES, finalProfiles));
-                if (saveTasks.length > 0) {
-                    await Promise.all(saveTasks);
-                }
-
-                // 删除订阅时同步清理它的节点快照，避免 D1 里留下孤儿数据。
-                const removedIds = Array.isArray(diff.subscriptions?.removed)
-                    ? diff.subscriptions.removed
-                    : [];
-                if (removedIds.length > 0 && env?.MISUB_DB) {
-                    await Promise.all(
-                        removedIds.map((id) =>
-                            deleteNodeSnapshotsForSubscription(env, id).catch(() => false)
-                        )
-                    );
-                }
-            } else {
-                const [subsHandled, profilesHandled] = await Promise.all([
-                    syncCollectionRowLevel(storageAdapter, 'subscriptions', finalMisubs),
-                    syncCollectionRowLevel(storageAdapter, 'profiles', finalProfiles),
-                ]);
-
-                const saveTasks = [];
-                if (!subsHandled) saveTasks.push(storageAdapter.put(KV_KEY_SUBS, finalMisubs));
-                if (!profilesHandled)
-                    saveTasks.push(storageAdapter.put(KV_KEY_PROFILES, finalProfiles));
-                if (saveTasks.length > 0) {
-                    await Promise.all(saveTasks);
-                }
-            }
+            [subsResult, profilesResult] = await Promise.all([
+                persistCollection(storageAdapter, 'subscriptions', currentMisubs, finalMisubs),
+                persistCollection(storageAdapter, 'profiles', currentProfiles, finalProfiles),
+            ]);
         } catch (storageError) {
             console.error('[API Error /misubs] Storage put failed:', storageError);
             return createJsonResponse(
@@ -721,30 +673,98 @@ export async function handleMisubsSave(request, env) {
             );
         }
 
-        // 步骤6.5: 清除节点缓存（订阅变动后确保拉取最新数据）
-        try {
-            const preserveKeys = (Array.isArray(finalMisubs) ? finalMisubs : [])
-                .filter((sub) => sub?.enableNodeCache === true)
-                .map((sub) => buildSubscriptionNodeCacheKey(sub));
-            const cacheResult = await clearAllNodeCaches(storageAdapter, { preserveKeys });
-            console.info(
-                `[API] Cleared ${cacheResult.cleared} node caches after subscription update, preserved ${cacheResult.skipped || 0}`
-            );
-        } catch (cacheError) {
-            // 缓存清除失败不影响保存结果
-            console.warn('[API] Failed to clear node caches:', cacheError.message);
+        const anyChanged = subsResult.changed || profilesResult.changed;
+
+        if (anyChanged) {
+            // 聚合缓存失效只写世代号（1 次 put），不再 list+逐个 delete；
+            // 单机场保护性缓存保留。失败不影响已落库的保存结果。
+            try {
+                const preserveKeys = finalMisubs
+                    .filter((sub) => sub?.enableNodeCache === true)
+                    .map((sub) => buildSubscriptionNodeCacheKey(sub));
+                await invalidateNodeCaches(storageAdapter, { preserveKeys });
+                console.info(
+                    `[API] Node cache generation bumped after save, preserved ${preserveKeys.length} protective caches`
+                );
+            } catch (cacheError) {
+                console.warn('[API] Failed to invalidate node caches:', cacheError.message);
+            }
+            clearPublicCaches();
         }
 
-        clearPublicCaches();
+        // 以下都是非关键副作用：响应先行，waitUntil 后台处理，
+        // 不再占用保存请求的子请求/CPU 预算。
+        const backgroundTasks = [];
 
-        const responseMisubs = await attachSubscriptionNodeCacheMeta(storageAdapter, finalMisubs);
+        // 删除订阅：清理节点快照与保护性缓存，避免孤儿数据
+        if (subsResult.removedIds.length > 0) {
+            const removedSubs = (currentMisubs || []).filter((sub) =>
+                subsResult.removedIds.includes(sub.id)
+            );
+            backgroundTasks.push(
+                (async () => {
+                    if (env?.MISUB_DB) {
+                        await Promise.all(
+                            subsResult.removedIds.map((id) =>
+                                deleteNodeSnapshotsForSubscription(env, id).catch(() => false)
+                            )
+                        );
+                    }
+                    if (typeof storageAdapter.delete === 'function') {
+                        await Promise.all(
+                            removedSubs.map((sub) =>
+                                storageAdapter
+                                    .delete(buildSubscriptionNodeCacheKey(sub))
+                                    .catch(() => false)
+                            )
+                        );
+                    }
+                })()
+            );
+        }
 
-        // 步骤7: 返回保存后的数据，确保前端能更新状态
+        // 临期/流量通知只查本次变化的机场（旧实现每次保存扫全部机场）
+        const changedHttpSubs = finalMisubs.filter(
+            (sub) =>
+                subsResult.changedIds.has(sub.id) &&
+                sub?.enabled &&
+                typeof sub.url === 'string' &&
+                sub.url.startsWith('http')
+        );
+        if (changedHttpSubs.length > 0) {
+            backgroundTasks.push(
+                Promise.all(
+                    changedHttpSubs.map((sub) =>
+                        checkAndNotify(sub, settings, env).catch((notifyError) =>
+                            console.warn(
+                                '[API] Notification failed for subscription:',
+                                sub?.name || sub?.url,
+                                notifyError
+                            )
+                        )
+                    )
+                )
+            );
+        }
+
+        if (backgroundTasks.length > 0) {
+            const background = Promise.all(backgroundTasks).catch((error) =>
+                console.warn('[API] Save background tasks failed:', error?.message || error)
+            );
+            if (typeof context?.waitUntil === 'function') {
+                context.waitUntil(background);
+            } else {
+                void background;
+            }
+        }
+
+        // 响应不再逐个回读保护缓存拼 nodeCacheCount（前端保留本地值），
+        // 保存响应只回已落库的集合本身。
         return createJsonResponse({
             success: true,
             message: diff ? '增量更新已保存' : '订阅源及订阅组已保存',
             data: {
-                misubs: responseMisubs,
+                misubs: finalMisubs,
                 profiles: finalProfiles,
             },
         });
@@ -1075,9 +1095,54 @@ export async function handleSettingsSave(request, env, context = null) {
             finalSettings.autoUpdateInterval = 0;
         }
 
-        // 使用存储适配器保存设置
+        // 设置未变（前端常整包回传）：跳过全部写与缓存失效，
+        // 避免每次点保存都三写存储 + 清全站节点缓存。
+        const preferencesOnlyEarly =
+            request.headers.get('x-misub-save-scope') === 'preferences';
+        const settingsUnchanged =
+            stableStringify(finalSettings) ===
+            stableStringify(migrateSettings(oldSettings).settings);
+        // 双存储时不早退：另一端可能还留着旧值，靠本次双写自愈；
+        // 但下面会跳过缓存失效与 TG 通知。
+        const dualStorage = Boolean(env?.MISUB_DB && StorageFactory.resolveKV(env));
+        if (settingsUnchanged && !preferencesOnlyEarly && !dualStorage) {
+            return createJsonResponse({
+                success: true,
+                message: '设置已保存',
+                data: redactSettingsForResponse(finalSettings),
+            });
+        }
+
+        // 每种已绑定存储只写一次并行落库（旧实现主存储+D1+KV 最多三写同一份；
+        // 未绑定的一端 createAdapter 必抛错还白等一轮）。
+        // 双写保留：SettingsCache 读取优先 D1，只写一端会读到另一端旧值。
         try {
-            await storageAdapter.put(KV_KEY_SETTINGS, finalSettings);
+            const writes = [storageAdapter.put(KV_KEY_SETTINGS, finalSettings)];
+            if (env?.MISUB_DB && storageAdapter.type !== STORAGE_TYPES.D1) {
+                writes.push(
+                    StorageFactory.createAdapter(env, STORAGE_TYPES.D1)
+                        .put(KV_KEY_SETTINGS, finalSettings)
+                        .catch((syncError) =>
+                            console.warn(
+                                '[API] Failed to sync settings to D1:',
+                                syncError?.message || syncError
+                            )
+                        )
+                );
+            }
+            if (StorageFactory.resolveKV(env) && storageAdapter.type !== STORAGE_TYPES.KV) {
+                writes.push(
+                    StorageFactory.createAdapter(env, STORAGE_TYPES.KV)
+                        .put(KV_KEY_SETTINGS, finalSettings)
+                        .catch((syncError) =>
+                            console.warn(
+                                '[API] Failed to sync settings to KV:',
+                                syncError?.message || syncError
+                            )
+                        )
+                );
+            }
+            await Promise.all(writes);
         } catch (storageError) {
             if (isStorageUnavailableError(storageError)) {
                 return createJsonResponse(
@@ -1092,19 +1157,6 @@ export async function handleSettingsSave(request, env, context = null) {
             throw storageError;
         }
 
-        // 双存储同步：尽量保持 KV / D1 一致
-        try {
-            const d1Adapter = StorageFactory.createAdapter(env, STORAGE_TYPES.D1);
-            await d1Adapter.put(KV_KEY_SETTINGS, finalSettings);
-        } catch (syncError) {
-            console.warn('[API] Failed to sync settings to D1:', syncError?.message || syncError);
-        }
-        try {
-            const kvAdapter = StorageFactory.createAdapter(env, STORAGE_TYPES.KV);
-            await kvAdapter.put(KV_KEY_SETTINGS, finalSettings);
-        } catch (syncError) {
-            console.warn('[API] Failed to sync settings to KV:', syncError?.message || syncError);
-        }
         SettingsCache.clear();
         clearPublicCaches();
 
@@ -1117,7 +1169,7 @@ export async function handleSettingsSave(request, env, context = null) {
                 oldSettings.storageType !== finalSettings.storageType);
         if (persistenceJustEnabled) {
             try {
-                await clearAllNodeCaches(storageAdapter);
+                await invalidateNodeCaches(storageAdapter);
             } catch (cacheError) {
                 console.warn(
                     '[API] Failed to purge node caches:',
@@ -1154,23 +1206,26 @@ export async function handleSettingsSave(request, env, context = null) {
         // 否则会漏掉必要的缓存失效。
         const preferencesOnly = request.headers.get('x-misub-save-scope') === 'preferences';
 
-        if (!preferencesOnly) {
-            // 清除节点缓存（设置变更可能影响节点处理逻辑；保留开启保护性缓存的单源节点缓存）
+        if (!preferencesOnly && !settingsUnchanged) {
+            // 世代号失效聚合缓存（1 次 put），不再读全量订阅+逐个删缓存；
+            // 单机场保护性缓存天然保留。
             try {
-                const currentMisubs =
-                    typeof storageAdapter.getAllSubscriptions === 'function'
-                        ? await storageAdapter.getAllSubscriptions()
-                        : (await storageAdapter.get(KV_KEY_SUBS)) || [];
-                const preserveKeys = (Array.isArray(currentMisubs) ? currentMisubs : [])
-                    .filter((sub) => sub?.enableNodeCache === true)
-                    .map((sub) => buildSubscriptionNodeCacheKey(sub));
-                await clearAllNodeCaches(storageAdapter, { preserveKeys });
+                await invalidateNodeCaches(storageAdapter);
             } catch (cacheError) {
                 console.warn('[API] Failed to clear node caches:', cacheError.message);
             }
 
             const message = `⚙️ *MiSub 设置更新* ⚙️\n\n您的 MiSub 应用设置已成功更新。`;
-            await sendTgNotification(finalSettings, message);
+            const notify = Promise.resolve()
+                .then(() => sendTgNotification(finalSettings, message))
+                .catch((error) =>
+                console.warn('[API] Settings TG notification failed:', error?.message || error)
+            );
+            if (typeof context?.waitUntil === 'function') {
+                context.waitUntil(notify);
+            } else {
+                void notify;
+            }
         }
 
         return createJsonResponse({
@@ -1273,12 +1328,11 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
         const settings = { ...defaultSettings, ...migrateSettings(rawSettings).settings };
         const publicPageEnabled = settings.enablePublicPage !== false;
         const defaultLocale = settings.defaultLocale || 'zh-CN';
-        // 公开页附加功能开关（Star 弹窗/访问计数/看板娘）：只下发布尔，
+        // 公开页附加功能开关（Star 弹窗/访问计数）：只下发布尔，
         // 旧设置缺失时 migrateSettings 已补默认值（全开）。
         const extras = {
             starPromptEnabled: settings.publicPageExtras?.starPromptEnabled !== false,
             visitCounterEnabled: settings.publicPageExtras?.visitCounterEnabled !== false,
-            mascotEnabled: settings.publicPageExtras?.mascotEnabled !== false,
         };
 
         const hero = {
@@ -1302,7 +1356,6 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
                     extras: {
                         starPromptEnabled: false,
                         visitCounterEnabled: false,
-                        mascotEnabled: false,
                     },
                     defaultLocale,
                 },

@@ -7,6 +7,7 @@ import { createStorageCache } from '../utils/cache-helper.js';
 import { DEFAULT_SETTINGS } from '../constants/default-settings.js';
 import { TIMING } from '../constants/timing.js';
 import { api } from '../lib/http.js';
+import { buildSavePayload, mergeSavedSubscriptions } from '../lib/data-save-diff.js';
 import { t } from '../i18n/index.js';
 
 const isDev = import.meta.env.DEV;
@@ -131,33 +132,36 @@ export const useDataStore = defineStore('data', () => {
         pruneInvalidReferences();
 
         try {
-            const sanitizedSubs = subscriptions.value.map((sub) => {
-                const { isUpdating, nodeCacheUpdatedAt, nodeCacheCount, ...rest } = sub;
-                return rest;
-            });
+            // 增量保存：与上次保存/拉取的快照（updateSnapshot 深拷贝）对比，
+            // 只发送变化条目 + 当前顺序；快照不可信或变化接近全量时
+            // buildSavePayload 会回退到旧的全量 { misubs, profiles } 载荷。
+            const { type, payload } = buildSavePayload(
+                { subscriptions: subscriptions.value, profiles: profiles.value },
+                lastSavedData
+            );
 
-            const payload = {
-                misubs: sanitizedSubs,
-                profiles: profiles.value.map((profile) => {
-                    const normalizedProfile = { ...profile };
-                    normalizedProfile.ruleLevel =
-                        normalizedProfile.ruleLevel || normalizedProfile.clashRuleLevel || '';
-                    delete normalizedProfile.clashRuleLevel;
-                    return normalizedProfile;
-                }),
-            };
+            if (type !== 'noop') {
+                const result = await api.post('/api/misubs', payload);
 
-            const result = await api.post('/api/misubs', payload);
+                if (!result.success) {
+                    throw new Error(result.message || t('store.saveFailed'));
+                }
 
-            if (!result.success) {
-                throw new Error(result.message || t('store.saveFailed'));
+                // Update local state with backend response (Source of Truth)。
+                // 响应仍是全量，但不再带 nodeCacheUpdatedAt/nodeCacheCount，
+                // 合并时按 id 保留本地已有的这两个字段。
+                if (result.data) {
+                    if (result.data.misubs) {
+                        subscriptions.value = mergeSavedSubscriptions(
+                            subscriptions.value,
+                            result.data.misubs
+                        );
+                    }
+                    if (result.data.profiles) profiles.value = result.data.profiles;
+                }
             }
-
-            // Update local state with backend response (Source of Truth)
-            if (result.data) {
-                if (result.data.misubs) subscriptions.value = result.data.misubs;
-                if (result.data.profiles) profiles.value = result.data.profiles;
-            }
+            // type === 'noop'：无任何变化（含顺序未变），不发请求，
+            // 直接走下面的成功状态/toast，保持原有 UX。
 
             updateSnapshot();
 

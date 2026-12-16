@@ -10,7 +10,7 @@
     import { useToastStore } from '../stores/toast.js';
     import { hasStoredLocale, useI18n } from '../i18n/index.js';
     import { copyTextToClipboard } from '../utils/clipboard.js';
-    import { shouldShowMascot, shouldShowStarPrompt } from '../utils/public-extras.js';
+    import { shouldShowStarPrompt } from '../utils/public-extras.js';
     import { parseCustomPageSource } from '../utils/custom-page-source.js';
     import { formatBytes } from '../lib/utils.js';
     import {
@@ -39,9 +39,6 @@
     );
     const StarPromptModal = defineAsyncComponent(
         () => import('../components/public/StarPromptModal.vue')
-    );
-    const DragonMascot = defineAsyncComponent(
-        () => import('../components/public/DragonMascot.vue')
     );
 
     const { t, locale, setLocale } = useI18n();
@@ -89,10 +86,8 @@
     const copyFeedback = ref(null); // { id, status: 'success' | 'error' }
     const copyStepState = ref('idle'); // idle | copied | error
     let copyFeedbackTimer = null;
-    // 公开页附加功能：Star 弹窗 / 访问计数 / 龙娘看板娘（后台开关 + 本机偏好）
+    // 公开页附加功能：Star 弹窗 / 访问计数（后台开关）
     const showStarPrompt = ref(false);
-    const visit = ref(null);
-    const mascotVisible = ref(false);
     let visitRecorded = false;
 
     const CLIENTS = [
@@ -425,17 +420,12 @@
             initPublicExtras();
         }
     }
-    // 配置回来后才决定看板娘显隐（避免后台已关还闪现），并记一次访问计数。
-    // 计数失败/关闭不影响公开页：看板娘只显示欢迎语。
+    // 配置回来后记一次访问计数；计数失败/关闭不影响公开页。
     function initPublicExtras() {
-        mascotVisible.value = shouldShowMascot(extras.value);
         if (visitRecorded || extras.value.visitCounterEnabled === false) return;
         visitRecorded = true;
         Promise.resolve()
             .then(() => api.post('/api/public/visit', {}))
-            .then((data) => {
-                if (data?.success && data.data?.enabled) visit.value = data.data;
-            })
             .catch(() => {});
     }
     async function fetchGuestbook() {
@@ -1030,7 +1020,6 @@
 
         <GuestbookModal :show="showGuestbook" :config="guestbookConfig" @close="showGuestbook = false; fetchGuestbook()" />
         <StarPromptModal v-model:show="showStarPrompt" />
-        <DragonMascot v-if="mascotVisible" :visit="visit" @close="mascotVisible = false" />
     </div>
 </template>
 

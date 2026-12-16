@@ -34,6 +34,7 @@ import {
     btn,
     splitTelegramText,
     markdownToTelegramHtml,
+    maskEmbeddedHosts,
     CARD_PAGE_SIZE,
 } from './telegram-cards.js';
 import { buildQrPng } from './telegram-qr.js';
@@ -360,6 +361,11 @@ export function endpointLabel(endpoint) {
  * IP 203.0.113.9:443 -> 203.***.***.9:443。只露首段前缀与尾段，
  * 不露完整主机名，更不含 UUID/密码/路径。
  */
+/** 列表里节点名脱敏：名称内嵌主机名/IP 也要打码（纯文本，调用方 esc）。 */
+export function maskedNodeName(name, server = '') {
+    return maskEmbeddedHosts(name || '未命名', server ? [server] : []);
+}
+
 export function maskedEndpointLabel(endpoint) {
     const server = String(endpoint?.server || '').trim();
     if (!server) return '未知';
@@ -454,10 +460,23 @@ export function buildStatusText({ subscriptions = [], profiles = [], now = Date.
         .filter(Boolean)
         .sort()
         .at(-1);
+    // 临期去重：同一订阅在数据里重复出现（同 id / 同链接 / 同名同到期日）
+    // 只列一次，待处理计数也按去重后算，避免 /stats 里一条刷两遍。
+    const seenExpiring = new Set();
     const expiring = subs
         .map((item) => ({ item, expiry: expiryInfo(item, now) }))
         .filter(({ expiry }) => expiry && expiry.days <= 7)
-        .sort((a, b) => a.expiry.days - b.expiry.days);
+        .sort((a, b) => a.expiry.days - b.expiry.days)
+        .filter(({ item, expiry }) => {
+            const keys = [
+                item.id ? `id:${item.id}` : '',
+                item.url ? `url:${String(item.url).trim()}` : '',
+                `name:${String(item.name || '未命名').trim()}|${expiry.date}`,
+            ].filter(Boolean);
+            if (keys.some((key) => seenExpiring.has(key))) return false;
+            keys.forEach((key) => seenExpiring.add(key));
+            return true;
+        });
     const failed = subs.filter((item) => item.lastError);
     const highTraffic = subs
         .map((item) => ({ item, traffic: trafficInfo(item) }))
@@ -553,7 +572,7 @@ function nodeBlock(item, index) {
     const endpoint = nodeEndpoint(item.url);
     if (endpoint?.server) lines.push(`🖥️ ${spoiler(endpointLabel(endpoint), true)}`);
     return listBlock(
-        `<b>${index}. ${item.enabled === false ? '⛔' : '✅'} ${esc(item.name || '未命名')}</b>`,
+        `<b>${index}. ${item.enabled === false ? '⛔' : '✅'} ${esc(maskedNodeName(item.name, endpoint?.server))}</b>`,
         lines
     );
 }
@@ -1188,11 +1207,21 @@ export async function executeReadTool(ctx, tool, args = {}) {
             return buildListResult(ctx, 'profile', args.page);
         case 'get_expiring_subscriptions': {
             const days = Math.min(365, Math.max(0, Number(args.days) || 30));
+            const seenMeta = new Set();
             const list = ctx.subscriptions
                 .filter(isSubscriptionItem)
                 .map((item) => subscriptionMeta(item, now))
                 .filter((meta) => meta.expireDays !== null && meta.expireDays <= days)
-                .sort((a, b) => a.expireDays - b.expireDays);
+                .sort((a, b) => a.expireDays - b.expireDays)
+                .filter((meta) => {
+                    const keys = [
+                        meta.id ? `id:${meta.id}` : '',
+                        `name:${meta.name}|${meta.expireDate}`,
+                    ].filter(Boolean);
+                    if (keys.some((key) => seenMeta.has(key))) return false;
+                    keys.forEach((key) => seenMeta.add(key));
+                    return true;
+                });
             await recordOpsAudit(ctx, 'expiring', 'ok', { days, count: list.length });
             if (!list.length)
                 return {
@@ -2571,7 +2600,7 @@ function nodeBlockWithSpoiler(ctx, item, index) {
     // 列表场景强制打码（不受 spoilerSensitive 设置控制）；详情才跟随设置。
     if (endpoint?.server) lines.push(`🖥️ ${spoiler(endpointLabel(endpoint), true)}`);
     return listBlock(
-        `<b>${index}. ${item.enabled === false ? '⛔' : '✅'} ${esc(item.name || '未命名')}</b>`,
+        `<b>${index}. ${item.enabled === false ? '⛔' : '✅'} ${esc(maskedNodeName(item.name, endpoint?.server))}</b>`,
         lines
     );
 }
@@ -2835,7 +2864,7 @@ export function searchResult(ctx, keyword) {
     const icon = { sub: '📡', node: '🚀', profile: '📁' };
     const blocks = hits.slice(0, 12).map(({ kind, item, index }) =>
         listBlock(
-            `<b>${icon[kind]} ${esc(item.name || '未命名')}</b>`,
+            `<b>${icon[kind]} ${esc(maskedNodeName(item.name, kind === 'node' ? nodeEndpoint(item.url)?.server : ''))}</b>`,
             [`${kind === 'sub' ? '订阅源' : kind === 'node' ? '手动节点' : '订阅组'} #${index + 1} · ${item.enabled === false ? '⛔ 停用' : '✅ 启用'}`]
         )
     );
@@ -4525,8 +4554,8 @@ export async function blacklistResult(ctx, page = 1) {
     const { slice, page: current, totalPages, offset } = paginateList(records, page);
     const autoCount = records.filter((record) => record.actor === 'auto').length;
     const blocks = slice.map((record, i) =>
-        listBlock(`<b>${offset + i + 1}. 🚫 ${esc(record.name || '未命名')}</b>`, [
-            `🔌 ${esc(record.protocol || '未知')} · ${record.origin === 'manual' ? '手动节点' : record.origin === 'subscription' ? `订阅 ${esc(record.sourceName || '')}` : '未知来源'}${record.actor === 'auto' ? ' · 🤖 自动排除' : ''}${record.status === 'candidate' ? ' · ♻️ 恢复候选' : ''}`,
+        listBlock(`<b>${offset + i + 1}. 🚫 ${esc(maskedNodeName(record.name, record.server))}</b>`, [
+            `🔌 ${esc(record.protocol || '未知')} · ${record.origin === 'manual' ? '手动节点' : record.origin === 'subscription' ? `订阅 ${esc(maskEmbeddedHosts(record.sourceName || ''))}` : '未知来源'}${record.actor === 'auto' ? ' · 🤖 自动排除' : ''}${record.status === 'candidate' ? ' · ♻️ 恢复候选' : ''}`,
             // 列表场景强制打码，不受 spoilerSensitive 设置控制
             record.server ? `🖥️ ${spoiler(record.port ? `${record.server}:${record.port}` : record.server, true)}` : '',
             record.reason ? `📝 ${esc(record.reason)}` : '',
@@ -4739,7 +4768,7 @@ export async function inspectResult(ctx, target = '', mode = 'all') {
             lines.push(`🌐 ${esc(bits.join(' · '))}`);
         }
         return listBlock(
-            `<b>${index + 1}. ${esc(node.name || '未命名')}</b>`,
+            `<b>${index + 1}. ${esc(maskedNodeName(node.name, node.server))}</b>`,
             lines.length ? lines : ['无结果']
         );
     });

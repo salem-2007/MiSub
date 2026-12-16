@@ -11,7 +11,7 @@ const deleteProfileById = vi.fn();
 const createAdapter = vi.fn();
 const getStorageType = vi.fn();
 const settingsCacheGet = vi.fn();
-const clearAllNodeCaches = vi.fn();
+const invalidateNodeCaches = vi.fn();
 const createNodeStore = vi.fn();
 
 vi.mock('../../functions/storage-adapter.js', () => ({
@@ -63,7 +63,7 @@ vi.mock('../../functions/modules/notifications.js', () => ({
 }));
 
 vi.mock('../../functions/services/node-cache-service.js', () => ({
-    clearAllNodeCaches: (...args) => clearAllNodeCaches(...args),
+    invalidateNodeCaches: (...args) => invalidateNodeCaches(...args),
 }));
 
 describe('api-handler storage helper usage', () => {
@@ -83,12 +83,12 @@ describe('api-handler storage helper usage', () => {
         createAdapter.mockReset();
         getStorageType.mockReset();
         settingsCacheGet.mockReset();
-        clearAllNodeCaches.mockReset();
+        invalidateNodeCaches.mockReset();
         createNodeStore.mockReset();
 
         getStorageType.mockResolvedValue('d1');
         settingsCacheGet.mockResolvedValue({});
-        clearAllNodeCaches.mockResolvedValue({ cleared: 0, failed: 0, skipped: 0 });
+        invalidateNodeCaches.mockResolvedValue({ generation: 'g1', preserved: 0 });
         createNodeStore.mockReturnValue(null);
         createAdapter.mockReturnValue({
             getAllSubscriptions,
@@ -155,9 +155,9 @@ describe('api-handler storage helper usage', () => {
         expect(getAllSubscriptions).toHaveBeenCalled();
         expect(getAllProfiles).toHaveBeenCalled();
         expect(infoSpy).toHaveBeenCalledWith('[API] Processing Diff Patch...');
-        expect(infoSpy).toHaveBeenCalledWith(
-            '[API] Cleared 0 node caches after subscription update, preserved 0'
-        );
+        // 无变化不写库、不失效缓存
+        expect(putSubscription).not.toHaveBeenCalled();
+        expect(invalidateNodeCaches).not.toHaveBeenCalled();
     });
 
     it('handleMisubsSave preserves protective caches only for subscriptions with node cache enabled', async () => {
@@ -193,17 +193,21 @@ describe('api-handler storage helper usage', () => {
         const response = await handleMisubsSave(request, { MISUB_DB: {} });
 
         expect(response.status).toBe(200);
-        expect(clearAllNodeCaches).toHaveBeenCalledWith(expect.any(Object), {
+        expect(invalidateNodeCaches).toHaveBeenCalledWith(expect.any(Object), {
             preserveKeys: ['node_cache_subscription_sub-enabled'],
         });
-        expect(infoSpy).toHaveBeenCalledWith(
-            '[API] Cleared 0 node caches after subscription update, preserved 0'
-        );
     });
 
     it('handleMisubsSave uses row-level helpers for simple diffs', async () => {
         const { handleMisubsSave } = await import('../../functions/modules/api-handler.js');
 
+        getAllSubscriptions.mockResolvedValue([
+            { id: 'sub-2', name: 'Sub Two Old', url: 'https://b.example.com' },
+            { id: 'sub-3', name: 'Sub Three', url: 'https://c.example.com' },
+        ]);
+        getAllProfiles.mockResolvedValue([
+            { id: 'profile-2', name: 'Profile Two', subscriptions: [], manualNodes: [] },
+        ]);
         get.mockResolvedValue({});
         const request = {
             async json() {
@@ -243,9 +247,7 @@ describe('api-handler storage helper usage', () => {
         expect(put).not.toHaveBeenCalledWith('misub_subscriptions_v1', expect.anything());
         expect(put).not.toHaveBeenCalledWith('misub_profiles_v1', expect.anything());
         expect(infoSpy).toHaveBeenCalledWith('[API] Processing Diff Patch...');
-        expect(infoSpy).toHaveBeenCalledWith(
-            '[API] Cleared 0 node caches after subscription update, preserved 0'
-        );
+        expect(invalidateNodeCaches).toHaveBeenCalledTimes(1);
     });
 
     it('handleMisubsSave full save uses row-level sync when helper APIs are available', async () => {
@@ -301,12 +303,10 @@ describe('api-handler storage helper usage', () => {
         expect(deleteProfileById).toHaveBeenCalledWith('profile-legacy');
         expect(put).not.toHaveBeenCalledWith('misub_subscriptions_v1', expect.anything());
         expect(put).not.toHaveBeenCalledWith('misub_profiles_v1', expect.anything());
-        expect(infoSpy).toHaveBeenCalledWith(
-            '[API] Cleared 0 node caches after subscription update, preserved 0'
-        );
+        expect(invalidateNodeCaches).toHaveBeenCalledTimes(1);
     });
 
-    it('handleSettingsSave preserves protective caches for subscriptions with node cache enabled', async () => {
+    it('handleSettingsSave invalidates aggregate caches by generation without reading subscriptions', async () => {
         const { handleSettingsSave } = await import('../../functions/modules/api-handler.js');
 
         getAllSubscriptions.mockResolvedValue([
@@ -336,9 +336,8 @@ describe('api-handler storage helper usage', () => {
         const response = await handleSettingsSave(request, { MISUB_DB: {} });
 
         expect(response.status).toBe(200);
-        expect(clearAllNodeCaches).toHaveBeenCalledWith(expect.any(Object), {
-            preserveKeys: ['node_cache_subscription_sub-enabled'],
-        });
+        expect(invalidateNodeCaches).toHaveBeenCalledWith(expect.any(Object));
+        expect(getAllSubscriptions).not.toHaveBeenCalled();
     });
 
     it('handleSettingsSave skips cache clearing when save scope is preferences only', async () => {
@@ -357,7 +356,7 @@ describe('api-handler storage helper usage', () => {
         const response = await handleSettingsSave(request, { MISUB_DB: {} });
 
         expect(response.status).toBe(200);
-        expect(clearAllNodeCaches).not.toHaveBeenCalled();
+        expect(invalidateNodeCaches).not.toHaveBeenCalled();
     });
 
     it('handleDataRequest attaches protective cache timestamp only for enabled HTTP subscriptions', async () => {
@@ -408,7 +407,7 @@ describe('api-handler storage helper usage', () => {
         expect(payload.misubs[2]).not.toHaveProperty('nodeCacheUpdatedAt');
     });
 
-    it('handleMisubsSave strips transient cache metadata before persistence and re-attaches live cache metadata in response', async () => {
+    it('handleMisubsSave strips transient cache metadata and does not re-read protective caches for the response', async () => {
         const { handleMisubsSave } = await import('../../functions/modules/api-handler.js');
 
         getAllSubscriptions.mockResolvedValue([]);
@@ -454,8 +453,10 @@ describe('api-handler storage helper usage', () => {
             enableNodeCache: true,
             sortIndex: 0,
         });
-        expect(payload.data.misubs[0].nodeCacheUpdatedAt).toBe('2026-11-24T07:00:00.000Z');
-        expect(payload.data.misubs[0].nodeCacheCount).toBe(1);
+        // 响应不回读保护缓存（前端保留本地 meta），省每机场一次大缓存读
+        expect(payload.data.misubs[0]).not.toHaveProperty('nodeCacheUpdatedAt');
+        expect(payload.data.misubs[0]).not.toHaveProperty('nodeCacheCount');
+        expect(get).not.toHaveBeenCalledWith('node_cache_subscription_sub-cached');
     });
 
     it('handleDataRequest supports D1 node persistence alongside protective cache metadata', async () => {

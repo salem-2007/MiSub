@@ -57,17 +57,26 @@ describe('useDataStore 错误提示契约（单次提示、不冒泡拒绝）', 
         apiPost.mockRejectedValue(new Error('save failed'));
         const { useDataStore } = await import('../../src/stores/useDataStore.js');
         const store = useDataStore();
+        // 无变化时 saveData 不发请求直接成功，这里先放一条数据确保真的发请求
+        // （快照为空、当前非空 → 回退全量保存）
+        store.subscriptions = [{ id: 'sub_1', name: 'A' }];
 
         await expect(store.saveData()).resolves.toBe(false);
+        expect(apiPost).toHaveBeenCalledTimes(1);
         expect(showToast).toHaveBeenCalledTimes(1);
         expect(showToast.mock.calls[0][1]).toBe('error');
     });
 
     it('saveData 成功时返回 true', async () => {
-        apiPost.mockResolvedValue({ success: true, data: { misubs: [], profiles: [] } });
+        apiPost.mockResolvedValue({
+            success: true,
+            data: { misubs: [{ id: 'sub_1', name: 'A' }], profiles: [] },
+        });
         const { useDataStore } = await import('../../src/stores/useDataStore.js');
         const store = useDataStore();
+        store.subscriptions = [{ id: 'sub_1', name: 'A' }];
 
         await expect(store.saveData()).resolves.toBe(true);
+        expect(apiPost).toHaveBeenCalledTimes(1);
     });
 });

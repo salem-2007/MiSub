@@ -172,6 +172,8 @@ const D1_KNOWN_SETTINGS_KEYS = new Set([
     'misub_guestbook_v1',
     'misub_settings_v1',
     'misub_restore_snapshot_latest',
+    // 聚合节点缓存世代号（见 services/node-cache-service.js）
+    'misub_node_cache_generation_v1',
     // 系统级 key（纯 D1 部署落 settings 表，见 modules/security/system-store.js）
     'SYSTEM_ADMIN_PASSWORD',
     'SYSTEM_ADMIN_PASSWORD_HASH',
@@ -741,6 +743,65 @@ class D1StorageAdapter {
         return Boolean(result?.success);
     }
 
+    /**
+     * 批量 upsert 行：db.batch 一次子请求写一批。
+     * 旧保存路径对 193 个手动节点逐条 putSubscription 并行发出，
+     * 每条都是一次子请求，免费版 50/请求直接爆掉返回 503。
+     * 无 batch 的环境（测试 mock）降级逐条。
+     */
+    async putItemsBatch(table, items) {
+        if (!Array.isArray(items) || items.length === 0) return true;
+        const CHUNK = 50;
+        if (typeof this.db.batch === 'function') {
+            for (let i = 0; i < items.length; i += CHUNK) {
+                const statements = items
+                    .slice(i, i + CHUNK)
+                    .map((item) =>
+                        this.db
+                            .prepare(
+                                `INSERT OR REPLACE INTO ${table} (id, data, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)`
+                            )
+                            .bind(item.id, JSON.stringify(item))
+                    );
+                await this.db.batch(statements);
+            }
+        } else {
+            const putOne =
+                table === 'profiles'
+                    ? (item) => this.putProfile(item)
+                    : (item) => this.putSubscription(item);
+            for (const item of items) await putOne(item);
+        }
+        invalidateD1CollectionCache(this.db, table);
+        this._invalidateReadMemo();
+        return true;
+    }
+
+    async deleteItemsBatch(table, ids) {
+        const unique = [...new Set((ids || []).filter(Boolean))];
+        if (unique.length === 0) return true;
+        const CHUNK = 50;
+        if (typeof this.db.batch === 'function') {
+            for (let i = 0; i < unique.length; i += CHUNK) {
+                const statements = unique
+                    .slice(i, i + CHUNK)
+                    .map((id) =>
+                        this.db.prepare(`DELETE FROM ${table} WHERE id = ?`).bind(id)
+                    );
+                await this.db.batch(statements);
+            }
+        } else {
+            const deleteOne =
+                table === 'profiles'
+                    ? (id) => this.deleteProfileById(id)
+                    : (id) => this.deleteSubscriptionById(id);
+            for (const id of unique) await deleteOne(id);
+        }
+        invalidateD1CollectionCache(this.db, table);
+        this._invalidateReadMemo();
+        return true;
+    }
+
     async getSubscriptionsByIds(ids = []) {
         if (!Array.isArray(ids) || ids.length === 0) return [];
         // D1 单条 SQL 绑定变量上限为 100，超过会报
@@ -790,14 +851,17 @@ class D1StorageAdapter {
      */
     async _replaceAllRows(table, items, putOne) {
         const keepIds = new Set(items.map((item) => String(item?.id || '')).filter(Boolean));
-        await Promise.all(items.map((item) => putOne(item)));
+        // 批量写：一批一次子请求，逐条并行 put 在节点多时会爆子请求额度
+        if (typeof this.db.batch === 'function') {
+            await this.putItemsBatch(table, items);
+        } else {
+            await Promise.all(items.map((item) => putOne(item)));
+        }
         const existing = await this.db.prepare(`SELECT id FROM ${table}`).all();
         const staleIds = (existing?.results || [])
             .map((row) => String(row.id))
             .filter((id) => !keepIds.has(id));
-        for (const id of staleIds) {
-            await this.db.prepare(`DELETE FROM ${table} WHERE id = ?`).bind(id).run();
-        }
+        await this.deleteItemsBatch(table, staleIds);
         return true;
     }
 

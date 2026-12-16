@@ -50,7 +50,13 @@ import {
     nodeEndpoint,
     maskedEndpointLabel,
 } from '../telegram-ops.js';
-import { splitTelegramText, stripHtml, spoiler, CARD_PAGE_SIZE } from '../telegram-cards.js';
+import {
+    splitTelegramText,
+    stripHtml,
+    spoiler,
+    maskEmbeddedHosts,
+    CARD_PAGE_SIZE,
+} from '../telegram-cards.js';
 
 // ==================== 存储与配置 ====================
 
@@ -1616,7 +1622,7 @@ async function handleSearchCommand(chatId, userId, args, env) {
             const protocol = node.url.split('://')[0].toUpperCase();
             const status = node.enabled ? '✅' : '⛔';
             const originalIdx = userNodes.indexOf(node) + 1;
-            message += `<b>${originalIdx}. ${escapeHtml(node.name || '未命名')}</b>\n${status} <code>${escapeHtml(protocol)}</code>\n\n`;
+            message += `<b>${originalIdx}. ${escapeHtml(maskEmbeddedHosts(node.name || '未命名', [nodeEndpoint(node.url)?.server]))}</b>\n${status} <code>${escapeHtml(protocol)}</code>\n\n`;
         });
 
         if (results.length > 10) {
