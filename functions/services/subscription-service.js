@@ -43,10 +43,12 @@ import {
  * 订阅获取配置常量
  */
 const FETCH_CONFIG = {
-    TIMEOUT: 18000, // 单次请求超时 18 秒
-    MAX_RETRIES: 2, // 最多重试 2 次
-    BASE_DELAY: 1000, // 重试基础延迟 1 秒
-    CONCURRENCY: 4, // 最大并发数
+    TIMEOUT: 12000, // 单次请求超时 12 秒（到响应头；body 另有读取 deadline）
+    // 只重试 1 次：旧值 2 次让上游 503/429 时单机场请求放大 3 倍、
+    // 最坏 3×18s+退避≈57s，多机场聚合时直接拖爆 Worker 预算。
+    MAX_RETRIES: 1,
+    BASE_DELAY: 500, // 重试基础延迟 0.5 秒
+    CONCURRENCY: 4, // 最大并发数（配合 8MB 响应上限，原始 buffer 峰值约 32MB）
     RETRYABLE_STATUS: [500, 502, 503, 504, 429], // 可重试的 HTTP 状态码
 };
 
@@ -402,10 +404,23 @@ export async function readSubscriptionNodeCache(storage, sub) {
     }
 }
 
-async function writeSubscriptionNodeCache(storage, sub, nodes) {
+async function writeSubscriptionNodeCache(storage, sub, nodes, existingEntry = undefined) {
     if (!storage?.put) return false;
     const realNodes = Array.isArray(nodes) ? nodes.filter(isRealProxyNode) : [];
     if (realNodes.length === 0) return false;
+
+    // 节点与过滤指纹都没变就不写 KV：保护性缓存没有新鲜度语义
+    // （updatedAt 仅作展示），每轮聚合刷新无条件重写全部机场缓存
+    // 是 KV 写额度的主要消耗（免费版每天仅 1000 次写）。
+    if (
+        existingEntry &&
+        Array.isArray(existingEntry.nodes) &&
+        existingEntry.nodes.length === realNodes.length &&
+        existingEntry.nodes.every((node, index) => node === realNodes[index]) &&
+        existingEntry.filterFingerprint === buildSubscriptionFilterFingerprint(sub)
+    ) {
+        return true;
+    }
 
     try {
         await storage.put(buildSubscriptionNodeCacheKey(sub), {
@@ -533,7 +548,9 @@ async function fetchWithRetry(url, init = {}, options = {}) {
                     if (retryAfter) {
                         const retryAfterSeconds = parseInt(retryAfter, 10);
                         if (!isNaN(retryAfterSeconds) && retryAfterSeconds > 0) {
-                            delay = Math.min(retryAfterSeconds * 1000, 30000); // 最多等待 30 秒
+                            // 最多等 5 秒：旧上限 30 秒会长时间占着并发槽位，
+                            // 后面的机场全部排队，聚合整体超时。
+                            delay = Math.min(retryAfterSeconds * 1000, 5000);
                         }
                     }
 
@@ -559,7 +576,11 @@ async function fetchWithRetry(url, init = {}, options = {}) {
         } catch (error) {
             lastError = error;
 
-            if (error?.code === 'SSRF_BLOCKED' || error?.code === 'RESPONSE_TOO_LARGE') {
+            if (
+                error?.code === 'SSRF_BLOCKED' ||
+                error?.code === 'RESPONSE_TOO_LARGE' ||
+                error?.code === 'RESPONSE_TIMEOUT'
+            ) {
                 throw error;
             }
             if (attempt === maxRetries) {
@@ -779,6 +800,57 @@ export async function generateCombinedNodeList(
     const limiter = createConcurrencyLimiter(FETCH_CONFIG.CONCURRENCY);
     let upstreamSuccessCount = 0; // 追踪真正从远程拉取成功的订阅数（不含 per-sub 缓存回退）
 
+    // 同一轮聚合内相同上游（URL+UA+证书选项）只拉一次：重复添加的机场、
+    // 橘子导入的重复订阅源不再重复下载与占用子请求。解析/过滤/前缀仍按
+    // 各订阅自己的配置执行，共享的只是原始响应体与响应头信息。
+    const sharedUpstreamFetches = new Map();
+    const fetchUpstreamShared = (requestUrl, processedUserAgent, allowPrivateSubscriptionUrls) => {
+        // 去掉保护性缓存的 _t 防缓存参数再做合并键，否则同 URL 每份订阅
+        // 时间戳不同、永远合并不了。
+        let dedupeUrl = requestUrl;
+        try {
+            const parsed = new URL(requestUrl);
+            parsed.searchParams.delete('_t');
+            dedupeUrl = parsed.toString();
+        } catch (_) {
+            /* 保持原样 */
+        }
+        const key = `${dedupeUrl}\n${processedUserAgent}\n${skipCertVerify ? 'skip-cert' : ''}`;
+        let pending = sharedUpstreamFetches.get(key);
+        if (!pending) {
+            pending = (async () => {
+                const response = await fetchWithRetry(
+                    requestUrl,
+                    {
+                        headers: { 'User-Agent': processedUserAgent },
+                        ...(skipCertVerify
+                            ? {
+                                  cf: {
+                                      insecureSkipVerify: true,
+                                      allowUntrusted: true,
+                                      validateCertificate: false,
+                                  },
+                              }
+                            : {}),
+                    },
+                    { allowPrivateSubscriptionUrls }
+                );
+                if (!response.ok) {
+                    try {
+                        await response.body?.cancel();
+                    } catch (_) {
+                        /* 忽略 */
+                    }
+                    return { ok: false, status: response.status, buffer: null, headers: null };
+                }
+                const buffer = await readResponseArrayBufferWithLimit(response);
+                return { ok: true, status: response.status, buffer, headers: response.headers };
+            })();
+            sharedUpstreamFetches.set(key, pending);
+        }
+        return pending;
+    };
+
     /**
      * 获取单个订阅内容
      * @param {Object} sub - 订阅对象
@@ -805,7 +877,9 @@ export async function generateCombinedNodeList(
             const needsRefresh = !snapshot || snapshot.fingerprintMatches === false;
             if (needsRefresh && budget > 0) {
                 context.lazyInitBudget = budget - 1;
-                snapshot = await ensureSnapshotForOutput(context.env, sub, { reason: 'subscription' });
+                snapshot = await ensureSnapshotForOutput(context.env, sub, {
+                    reason: 'subscription',
+                });
             }
             if (!snapshot) {
                 recordEmptyRuntimeInfo();
@@ -825,14 +899,19 @@ export async function generateCombinedNodeList(
                 ? realSnapshotNodes.map((node) => prependNodeName(node, sub.name)).join('\n')
                 : realSnapshotNodes.join('\n');
         }
-        const readCachedNodes = async () => {
-            if (!cacheEnabled) return [];
-            const cached = await readSubscriptionNodeCache(storage, sub);
-            return cached?.nodes || [];
+        // 保护性缓存每轮最多读一次 KV，多个回退/骤降判断共用同一份结果。
+        // 旧实现同一机场在一轮刷新里最多 get 3 次相同 key。
+        let cacheEntryPromise = null;
+        const readCacheEntry = () => {
+            if (!cacheEnabled) return Promise.resolve(null);
+            if (!cacheEntryPromise) {
+                cacheEntryPromise = readSubscriptionNodeCache(storage, sub);
+            }
+            return cacheEntryPromise;
         };
-        const readCacheEntry = async () => {
-            if (!cacheEnabled) return null;
-            return readSubscriptionNodeCache(storage, sub);
+        const readCachedNodes = async () => {
+            const cached = await readCacheEntry();
+            return cached?.nodes || [];
         };
         // 旧缓存没有指纹时视为"配置未变化"，保持原有的截断保护行为
         const hasFilterConfigChanged = (cached) =>
@@ -844,7 +923,6 @@ export async function generateCombinedNodeList(
             const customUserAgent =
                 typeof sub.customUserAgent === 'string' ? sub.customUserAgent.trim() : '';
             const processedUserAgent = customUserAgent || getProcessedUserAgent(userAgent, sub.url);
-            const requestHeaders = { 'User-Agent': processedUserAgent };
 
             // [Fetch Proxy] 获取单点订阅专属拉取代理前缀
             const allowPrivateSubscriptionUrls = config?.allowPrivateSubscriptionUrls === true;
@@ -869,28 +947,17 @@ export async function generateCombinedNodeList(
                 allowPrivate: allowPrivateSubscriptionUrls,
             }).toString();
 
-            const response = await fetchWithRetry(
+            const upstream = await fetchUpstreamShared(
                 requestUrl,
-                {
-                    headers: requestHeaders,
-                ...(skipCertVerify
-                    ? {
-                          cf: {
-                              insecureSkipVerify: true,
-                              allowUntrusted: true,
-                              validateCertificate: false,
-                          },
-                      }
-                        : {}),
-                },
-                { allowPrivateSubscriptionUrls }
+                processedUserAgent,
+                allowPrivateSubscriptionUrls
             );
 
-            if (!response.ok) {
+            if (!upstream.ok) {
                 recordEmptyRuntimeInfo();
                 return (await readCachedNodes()).join('\n');
             }
-            const buffer = await readResponseArrayBufferWithLimit(response);
+            const buffer = upstream.buffer;
             let text = new TextDecoder('utf-8').decode(buffer);
 
             text = await decodeBase64Content(text);
@@ -899,7 +966,10 @@ export async function generateCombinedNodeList(
             const parsedObjects = parseNodeList(text);
 
             let fallbackParsedObjects = parsedObjects;
-            if (parsedObjects.length === 0) {
+            // 0 节点回退（把原始字节当 base64 再解一遍）只对小响应做：
+            // 大响应解析出 0 节点基本是错误页/HTML，再做一遍全量
+            // base64 编码+解码+解析纯属烧 CPU 与内存。
+            if (parsedObjects.length === 0 && buffer.byteLength <= 2 * 1024 * 1024) {
                 const fallbackText = await decodeBase64Content(encodeArrayBufferToBase64(buffer));
                 const fallbackNodes = parseNodeList(fallbackText);
                 if (fallbackNodes.length > 0) {
@@ -956,18 +1026,19 @@ export async function generateCombinedNodeList(
             }
 
             if (cacheEnabled) {
-                await writeSubscriptionNodeCache(storage, sub, realNodes);
+                // 传入已读到的缓存条目，内容未变时跳过 KV 写（见函数内说明）。
+                await writeSubscriptionNodeCache(storage, sub, realNodes, await readCacheEntry());
             }
 
             if (realNodes.length > 0) {
                 upstreamSuccessCount++;
                 const userInfo = parseSubscriptionUserInfoHeader(
-                    response.headers.get('subscription-userinfo')
+                    upstream.headers.get('subscription-userinfo')
                 );
                 // 机场识别：仅使用响应头自报名称（零额外请求）。
                 // 官网标题兜底改为「按需触发」——见 /api/detect_airport_name，
                 // 避免每次刷新订阅都多发一次外部请求（拖慢整体、增加失败面）。
-                const detectedName = parseSubscriptionProfileTitle(response.headers);
+                const detectedName = parseSubscriptionProfileTitle(upstream.headers);
                 const runtimeInfo = {
                     nodeCount: realNodes.length,
                     userInfo,
@@ -1163,6 +1234,12 @@ export async function generateCombinedNodeList(
  */
 async function decodeBase64Content(text) {
     try {
+        // 快速路径：base64 字母表里没有 ':'，出现协议分隔符或 YAML 标记
+        // 就一定是明文，直接返回，省掉整串去空白复制 + 全量校验扫描。
+        const head = text.slice(0, 4096);
+        if (head.includes('://') || /(^|\n)\s*proxies\s*:/.test(head)) {
+            return text;
+        }
         const cleanedText = text.replace(/\s/g, '');
         const { isValidBase64 } = await import('../utils/format-utils.js');
         if (isValidBase64(cleanedText)) {
@@ -1255,8 +1332,6 @@ function applyManualNodeName(nodeUrl, customName) {
 export function applyFilterRules(validNodes, sub) {
     return applyFilterRulesShared(validNodes, sub);
 }
-
-
 
 /**
  * 桥接模式：将旧版 NodeTransform 配置转换为新的 Operator 列表

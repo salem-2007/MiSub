@@ -97,6 +97,48 @@ export async function resolveEntryIps(server, options = {}) {
         .replace(/^\[|\]$/g, '')
         .toLowerCase();
 
+    // 请求内缓存（调用方传入 Map）：同批节点常共用同一服务器域名，
+    // 去重后每域名只花一次 DoH 子请求。只在单请求生命周期内有效，
+    // 失败结果也缓存，避免解析器故障时整批反复烧子请求。
+    const cache = options.cache instanceof Map ? options.cache : null;
+    const cacheKey = `${options.mode || 'full'}:${hostname}`;
+    if (cache?.has(cacheKey)) return cache.get(cacheKey);
+    const resolution = await resolveEntryIpsUncached(hostname, {
+        settings,
+        fetchImpl,
+        timeoutMs,
+        mode: options.mode,
+    });
+    if (cache) cache.set(cacheKey, resolution);
+    return resolution;
+}
+
+async function dohQuery(fetchImpl, dohUrl, hostname, type, timeoutMs) {
+    const url = `${dohUrl}?name=${encodeURIComponent(hostname)}&type=${type}`;
+    const response = await fetchWithTimeout(
+        fetchImpl,
+        url,
+        { headers: { Accept: 'application/dns-json' } },
+        timeoutMs
+    );
+    if (!response?.ok) throw new Error(`DoH HTTP ${response?.status || 'error'}`);
+    return parseDohResponse(await response.json());
+}
+
+function dohResult(hostname, dohUrl, ipv4, ipv6) {
+    const all = [...ipv4, ...ipv6];
+    return {
+        hostname,
+        ipv4,
+        ipv6,
+        publicIps: all.filter((ip) => classifyIp(ip) === 'public'),
+        blockedIps: all.filter((ip) => classifyIp(ip) !== 'public'),
+        source: 'doh',
+        dohUrl,
+    };
+}
+
+async function resolveEntryIpsUncached(hostname, { settings, fetchImpl, timeoutMs, mode }) {
     if (isIpAddress(hostname)) {
         const ip = normalizeIp(hostname);
         const classification = classifyIp(ip);
@@ -126,35 +168,44 @@ export async function resolveEntryIps(server, options = {}) {
 
     const dohUrls = [settings.doh.url, settings.doh.fallbackUrl].filter(Boolean);
     let lastError = null;
-    for (const dohUrl of dohUrls) {
-        try {
-            const results = await Promise.all(
-                [1, 28].map(async (type) => {
-                    const url = `${dohUrl}?name=${encodeURIComponent(hostname)}&type=${type}`;
-                    const response = await fetchWithTimeout(
-                        fetchImpl,
-                        url,
-                        { headers: { Accept: 'application/dns-json' } },
-                        timeoutMs
-                    );
-                    if (!response?.ok) throw new Error(`DoH HTTP ${response?.status || 'error'}`);
-                    return parseDohResponse(await response.json());
-                })
-            );
-            const ipv4 = [...new Set(results.flatMap((r) => r.ipv4))];
-            const ipv6 = [...new Set(results.flatMap((r) => r.ipv6))];
-            const all = [...ipv4, ...ipv6];
-            return {
-                hostname,
-                ipv4,
-                ipv6,
-                publicIps: all.filter((ip) => classifyIp(ip) === 'public'),
-                blockedIps: all.filter((ip) => classifyIp(ip) !== 'public'),
-                source: 'doh',
-                dohUrl,
-            };
-        } catch (error) {
-            lastError = error;
+
+    if (mode === 'latency') {
+        // 延迟/轻量检测只需一个公网入口做连通与 SSRF 校验：A 优先，
+        // 典型只花 1 个 DoH 子请求（旧实现 A+AAAA 并行恒花 2 个）。
+        // 主解析器网络错误才换备用；A 无公网结果再补查 AAAA（纯 v6 节点）。
+        // 上限 2 次 DoH，保证分片子请求预算可算（见 subrequest-budget.js）。
+        let attempts = 0;
+        for (const dohUrl of dohUrls) {
+            if (attempts >= 2) break;
+            try {
+                attempts += 1;
+                const a = await dohQuery(fetchImpl, dohUrl, hostname, 1, timeoutMs);
+                const ipv4 = [...new Set(a.ipv4)];
+                if (ipv4.some((ip) => classifyIp(ip) === 'public')) {
+                    return dohResult(hostname, dohUrl, ipv4, []);
+                }
+                if (attempts < 2) {
+                    attempts += 1;
+                    const aaaa = await dohQuery(fetchImpl, dohUrl, hostname, 28, timeoutMs);
+                    return dohResult(hostname, dohUrl, ipv4, [...new Set(aaaa.ipv6)]);
+                }
+                return dohResult(hostname, dohUrl, ipv4, []);
+            } catch (error) {
+                lastError = error;
+            }
+        }
+    } else {
+        for (const dohUrl of dohUrls) {
+            try {
+                const results = await Promise.all(
+                    [1, 28].map((type) => dohQuery(fetchImpl, dohUrl, hostname, type, timeoutMs))
+                );
+                const ipv4 = [...new Set(results.flatMap((r) => r.ipv4))];
+                const ipv6 = [...new Set(results.flatMap((r) => r.ipv6))];
+                return dohResult(hostname, dohUrl, ipv4, ipv6);
+            } catch (error) {
+                lastError = error;
+            }
         }
     }
     return {
@@ -254,6 +305,14 @@ export function normalizeIpinfo(json, ip) {
         abuseScore: null,
         blocklist: null,
     };
+}
+
+/** 任一情报数据源已配置（未配置时上层应跳过缓存 KV 读写，省子请求）。 */
+export function ipIntelConfigured(rawSettings) {
+    const settings = normalizeNodeInspectionSettings(rawSettings);
+    return [settings.ipIntel.primary, settings.ipIntel.fallback].some(
+        (provider) => provider && provider !== 'none' && providerConfigured(provider, settings)
+    );
 }
 
 function providerConfigured(provider, settings) {

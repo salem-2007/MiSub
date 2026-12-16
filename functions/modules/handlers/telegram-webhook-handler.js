@@ -43,9 +43,14 @@ import {
     buildOpsHelpText,
     buildHelpKeyboard,
     buildMenuResult,
+    buildListResult,
+    buildStatusText,
     recordOpsAudit,
+    consumeSettingInput,
+    nodeEndpoint,
+    maskedEndpointLabel,
 } from '../telegram-ops.js';
-import { splitTelegramText, stripHtml, spoiler } from '../telegram-cards.js';
+import { splitTelegramText, stripHtml, spoiler, CARD_PAGE_SIZE } from '../telegram-cards.js';
 
 // ==================== 存储与配置 ====================
 
@@ -426,9 +431,11 @@ async function resolveGroupCallbackName(type, raw, userId, env) {
     if (idxMatch) {
         const allNodes = await getUserNodes(userId, env);
         const nodes =
-            type === 'sub'
-                ? allNodes.filter((n) => /^https?:\/\//i.test(n.url || ''))
-                : allNodes.filter((n) => !/^https?:\/\//i.test(n.url || ''));
+            type === 'all'
+                ? allNodes
+                : type === 'sub'
+                  ? allNodes.filter((n) => /^https?:\/\//i.test(n.url || ''))
+                  : allNodes.filter((n) => !/^https?:\/\//i.test(n.url || ''));
         const entries = sortedGroupEntries(nodes);
         return entries[Number(idxMatch[1])]?.[0] ?? null;
     }
@@ -871,7 +878,7 @@ async function sendTelegramDocument(chatId, document, env, requestCache = null) 
         form.append(
             'document',
             new File([document.content], document.filename || 'misub-backup.json', {
-                type: 'application/json',
+                type: document.type || 'application/json',
             })
         );
         const response = await fetch(
@@ -1162,6 +1169,199 @@ async function handleMenuCommand(chatId, env, messageId = null, requestCache = n
         await editTelegramMessage(chatId, messageId, text, env, { requestCache: cache, reply_markup: keyboard });
     } else {
         await sendTelegramMessage(chatId, text, env, { requestCache: cache, reply_markup: keyboard });
+    }
+}
+
+/**
+ * 处理 /list node|sub 命令与旧列表回调（grp_ 分组、list_page_ 分页）。
+ *
+ * 文案复用 telegram-ops 的卡片列表（buildListResult）：列表服务器地址
+ * 强制 spoiler 打码、不露链接原文与原始 ID；这里只负责旧回调格式的
+ * 按钮——分页 list_page_<type>_<0起页码>_<分组编码>（all/none/g<序号>，
+ * 与 list_page_ 解析及 resolveGroupCallbackName 往返），编号按钮
+ * node_action_<node|sub>_<该类型内序号>（详情回调按类型内序号取项，
+ * 分组过滤时也要映射回去，不能用分组内序号）。
+ *
+ * @param {number} page 0 起页码（旧调用点口径；卡片层是 1 起，内部转换）
+ * @param {string} type 'node' | 'sub' | 'all'
+ * @param {string|null} groupFilter null = 全部，'__none__' = 未分组，其余为分组名
+ */
+async function handleListCommand(
+    chatId,
+    userId,
+    env,
+    page = 0,
+    type = 'all',
+    messageId = null,
+    requestCache = null,
+    groupFilter = null
+) {
+    const cache = requestCache || createRequestCache();
+    const kind = ['node', 'sub', 'all'].includes(type) ? type : 'all';
+    try {
+        const allNodes = await getUserNodes(userId, env);
+        const isSub = (item) => /^https?:\/\//i.test(item?.url || '');
+        const typedPool =
+            kind === 'sub'
+                ? allNodes.filter(isSub)
+                : kind === 'node'
+                  ? allNodes.filter((item) => !isSub(item))
+                  : allNodes;
+        const pool =
+            groupFilter === '__none__'
+                ? typedPool.filter((item) => !(item.group || '').trim())
+                : groupFilter
+                  ? typedPool.filter((item) => (item.group || '').trim() === groupFilter)
+                  : typedPool;
+
+        const totalPages = Math.max(1, Math.ceil(pool.length / CARD_PAGE_SIZE));
+        const requested = Number.isFinite(Number(page)) ? Math.trunc(Number(page)) : 0;
+        const currentPage = Math.min(Math.max(0, requested), totalPages - 1);
+        const offset = currentPage * CARD_PAGE_SIZE;
+        const slice = pool.slice(offset, offset + CARD_PAGE_SIZE);
+
+        let text;
+        if (pool.length === 0 && groupFilter) {
+            const label = kind === 'sub' ? '机场订阅' : kind === 'node' ? '节点' : '资源';
+            const scope =
+                groupFilter === '__none__'
+                    ? '未分组里'
+                    : `分组「${escapeHtml(groupFilter)}」里`;
+            text = `📋 <b>暂无${label}</b>\n━━━━━━━━━━━━━━\n${scope}还没有${label}，点下面按钮换个分组看看。`;
+        } else {
+            const settings = await getCachedSettings(env, cache);
+            text = buildListResult(
+                { subscriptions: allNodes, profiles: [], settings },
+                kind,
+                currentPage + 1,
+                groupFilter
+            ).text;
+        }
+
+        const rows = [];
+        if (slice.length) {
+            rows.push(
+                slice.map((item, i) => {
+                    const itemKind = isSub(item) ? 'sub' : 'node';
+                    const kindPool = allNodes.filter((entry) =>
+                        itemKind === 'sub' ? isSub(entry) : !isSub(entry)
+                    );
+                    return {
+                        text: `${offset + i + 1}`,
+                        callback_data: `node_action_${itemKind}_${kindPool.indexOf(item)}`,
+                    };
+                })
+            );
+        }
+        if (totalPages > 1) {
+            const groupCode =
+                groupFilter === '__none__'
+                    ? 'none'
+                    : groupFilter
+                      ? `g${Math.max(
+                            0,
+                            sortedGroupEntries(typedPool).findIndex(
+                                ([name]) => name === groupFilter
+                            )
+                        )}`
+                      : 'all';
+            const nav = [];
+            if (currentPage > 0) {
+                nav.push({
+                    text: '⬅️ 上一页',
+                    callback_data: `list_page_${kind}_${currentPage - 1}_${groupCode}`,
+                });
+            }
+            nav.push({ text: `${currentPage + 1}/${totalPages}`, callback_data: 'noop' });
+            if (currentPage < totalPages - 1) {
+                nav.push({
+                    text: '下一页 ➡️',
+                    callback_data: `list_page_${kind}_${currentPage + 1}_${groupCode}`,
+                });
+            }
+            rows.push(nav);
+        }
+        rows.push(
+            kind === 'all'
+                ? [{ text: '🏠 菜单', callback_data: 'cmd_menu' }]
+                : [
+                      { text: '🔙 返回分组', callback_data: `cmd_list_${kind}` },
+                      { text: '🏠 菜单', callback_data: 'cmd_menu' },
+                  ]
+        );
+        const keyboard = { inline_keyboard: rows };
+        if (messageId) {
+            await editTelegramMessage(chatId, messageId, text, env, {
+                requestCache: cache,
+                reply_markup: keyboard,
+            });
+        } else {
+            await sendTelegramMessage(chatId, text, env, {
+                requestCache: cache,
+                reply_markup: keyboard,
+            });
+        }
+    } catch (error) {
+        console.error('[Telegram Push] List command failed:', error?.message || error);
+        await sendTelegramMessage(
+            chatId,
+            `❌ 获取列表失败：${escapeHtml(String(error?.message || '未知错误').slice(0, 120))}`,
+            env,
+            { requestCache: cache }
+        ).catch(() => {});
+    }
+}
+
+/**
+ * 处理 /stats 命令（及菜单 cmd_stats 回调）。
+ * 复用 telegram-ops 状态卡片（buildStatusText），再补旧版的节点协议分布；
+ * 不露链接原文与原始 ID。
+ */
+async function handleStatsCommand(chatId, userId, env, requestCache = null) {
+    const cache = requestCache || createRequestCache();
+    try {
+        const userNodes = await getUserNodes(userId, env);
+        const profiles = await getCachedProfiles(env, cache);
+        let text = buildStatusText({ subscriptions: userNodes, profiles });
+
+        const protocolCounts = new Map();
+        userNodes.forEach((item) => {
+            if (/^https?:\/\//i.test(item?.url || '')) return;
+            const raw = String(item?.url || '')
+                .split('://')[0]
+                .toUpperCase();
+            const protocol = /^[A-Z0-9][A-Z0-9+-]*$/.test(raw) ? raw : '其他';
+            protocolCounts.set(protocol, (protocolCounts.get(protocol) || 0) + 1);
+        });
+        if (protocolCounts.size > 0) {
+            text +=
+                '\n\n<b>节点协议分布</b>\n' +
+                [...protocolCounts.entries()]
+                    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+                    .map(([protocol, count]) => `• ${escapeHtml(protocol)}：${count}`)
+                    .join('\n');
+        }
+
+        await sendTelegramMessage(chatId, text, env, {
+            requestCache: cache,
+            reply_markup: {
+                inline_keyboard: [
+                    [
+                        { text: '🚀 节点列表', callback_data: 'cmd_list_node' },
+                        { text: '📡 机场列表', callback_data: 'cmd_list_sub' },
+                        { text: '🏠 菜单', callback_data: 'cmd_menu' },
+                    ],
+                ],
+            },
+        });
+    } catch (error) {
+        console.error('[Telegram Push] Stats command failed:', error?.message || error);
+        await sendTelegramMessage(
+            chatId,
+            `❌ 获取统计失败：${escapeHtml(String(error?.message || '未知错误').slice(0, 120))}`,
+            env,
+            { requestCache: cache }
+        ).catch(() => {});
     }
 }
 
@@ -1537,18 +1737,10 @@ async function handleInfoCommand(chatId, userId, args, env) {
             ? new Date(node.created_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })
             : '未知';
 
-        // 脱敏显示服务器地址
-        let serverInfo = '未解析';
-        try {
-            const urlPart = node.url.split('://')[1]?.split('#')[0];
-            if (urlPart) {
-                // 简单脱敏
-                serverInfo =
-                    urlPart.length > 20
-                        ? urlPart.substring(0, 10) + '...' + urlPart.slice(-8)
-                        : urlPart;
-            }
-        } catch {}
+        // 脱敏显示服务器地址：解析 host:port 后打码（hk***.com:443），
+        // 绝不截断链接原文——那会露 UUID/密码片段。
+        const endpoint = nodeEndpoint(node.url);
+        const serverInfo = endpoint?.server ? maskedEndpointLabel(endpoint) : '未解析';
 
         const cfg = await getTelegramPushConfig(env);
         let message = `📄 <b>详情 #${idx + 1} · ${escapeHtml(node.name || '未命名')}</b>\n━━━━━━━━━━━━━━\n`;
@@ -1683,33 +1875,40 @@ async function handleExportCommand(chatId, userId, args, env) {
                 break;
         }
 
-        let message = `📦 <b>导出成功</b>\n\n`;
-        message += `格式：${formatName}\n`;
-        message += `节点：${userNodes.length} 个\n\n`;
-
-        if (content.length > 3000) {
-            // 内容太长，分块发送
-            message += `内容较长，请分段复制：`;
-            await sendTelegramMessage(chatId, message, env);
-
-            // 分块发送
-            const chunkSize = 3000;
-            const cfg = await getTelegramPushConfig(env);
-            for (let i = 0; i < content.length; i += chunkSize) {
-                const chunk = content.substring(i, i + chunkSize);
-                await sendTelegramMessage(chatId, spoiler(chunk, cfg.spoiler_sensitive !== false), env);
-            }
-        } else {
-            const cfg = await getTelegramPushConfig(env);
-            message += spoiler(content, cfg.spoiler_sensitive !== false);
-            await sendTelegramMessage(chatId, message, env);
-        }
-
-        await sendTelegramMessage(
+        // 一律文件发送（小内容也走文件），消息里只发摘要卡片，
+        // 不再把 Base64/链接一大坨甩进聊天记录。
+        const now = new Date();
+        const stamp =
+            now.toISOString().slice(0, 10).replace(/-/g, '') +
+            '-' +
+            now.toISOString().slice(11, 19).replace(/:/g, '');
+        const formatSlug = formatName === 'Base64' ? 'base64' : 'urls';
+        const filename = `misub-export-${stamp}-${formatSlug}.txt`;
+        const summary =
+            `📦 <b>导出节点</b>\n━━━━━━━━━━━━━━\n` +
+            `格式：${formatName}\n` +
+            `节点：${userNodes.length} 个\n` +
+            `文件：${filename}\n\n` +
+            '💡 /export - Base64（默认）\n/export url - 原始链接';
+        const sent = await sendTelegramDocument(
             chatId,
-            '💡 <b>导出格式</b>\n' + '/export - Base64（默认）\n' + '/export url - 原始链接',
+            {
+                content,
+                filename,
+                type: 'text/plain',
+                caption: `📦 导出节点 · 格式 ${formatName} · ${userNodes.length} 个`,
+            },
             env
         );
+        if (!sent?.ok) {
+            await sendTelegramMessage(
+                chatId,
+                `❌ 导出文件发送失败：${escapeHtml(sent?.error || '未知错误')}`,
+                env
+            );
+            return;
+        }
+        await sendTelegramMessage(chatId, summary, env);
     } catch (error) {
         console.error('[Telegram Push] Export command failed:', error);
         await sendTelegramMessage(chatId, `❌ 导出失败: ${escapeHtml(error.message)}`, env);
@@ -3765,6 +3964,13 @@ export async function handleTelegramWebhook(request, env, context = null) {
             }
 
             if (!text) {
+                return createJsonResponse({ ok: true });
+            }
+
+            // 设置卡片「回复输入」等待中：下一条消息是新值，不当指令/链接/自然语言
+            const settingInputResult = await consumeSettingInput(ctx, text);
+            if (settingInputResult) {
+                await sendOpsResult(chatId, settingInputResult, env, requestCache);
                 return createJsonResponse({ ok: true });
             }
 

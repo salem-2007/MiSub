@@ -62,9 +62,10 @@ export const DEFAULT_NODE_INSPECTION_SETTINGS = Object.freeze({
     ipType: Object.freeze({ enabled: true }),
     regionMatch: Object.freeze({ enabled: true }),
     blacklist: Object.freeze({
-        // 自动排除独立开关，默认关闭
+        // 自动排除独立开关，默认关闭；仅真实代理检测失败触发，
+        // 阈值默认 5 且下限 3，避免轻量检测误报批量误排除
         autoExcludeEnabled: false,
-        autoExcludeFailureThreshold: 3,
+        autoExcludeFailureThreshold: 5,
         defaultRefreshPolicy: 'keep-excluded',
         // 是否在订阅输出中隐藏「不可用」节点（未知/未检测不隐藏）
         hideUnavailable: false,
@@ -200,7 +201,7 @@ export function normalizeNodeInspectionSettings(raw) {
             autoExcludeFailureThreshold: clampInt(
                 blacklist.autoExcludeFailureThreshold,
                 d.blacklist.autoExcludeFailureThreshold,
-                1,
+                3,
                 10
             ),
             defaultRefreshPolicy: REFRESH_POLICIES.includes(blacklist.defaultRefreshPolicy)

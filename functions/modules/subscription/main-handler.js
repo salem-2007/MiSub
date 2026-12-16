@@ -1,4 +1,5 @@
 import { StorageFactory } from '../../storage-adapter.js';
+import { hashString } from './output-cache.js';
 import {
     migrateConfigSettings,
     formatBytes,
@@ -72,6 +73,57 @@ const PROFILE_DOWNLOAD_COUNT_PREFIX = 'misub_profile_download_count_';
 // [Fix] 计数 key 恒定使用内部主键：改自定义 ID、重置链接都不会让统计掉档
 function getProfileDownloadCountKey(profile) {
     return `${PROFILE_DOWNLOAD_COUNT_PREFIX}${profile.id}`;
+}
+
+/**
+ * 下载计数合并写：旧实现每次订阅请求都读+写一次存储（KV 写配额
+ * 免费版 1000 次/天，客户端定时拉取即可烧光）。改为 isolate 内累积，
+ * 满 20 次或距首次累积 5 分钟才落盘；isolate 回收可能丢最后不足
+ * 20 次计数——计数本身在并发下就是读-改-写近似值，可接受。
+ */
+const DOWNLOAD_COUNT_FLUSH_AT = 20;
+const DOWNLOAD_COUNT_FLUSH_MS = 5 * 60 * 1000;
+const pendingDownloadCounts = new Map(); // key -> { count, firstAt }
+
+export function queueProfileDownloadCount(context, storageAdapter, profile, now = Date.now()) {
+    const key = getProfileDownloadCountKey(profile);
+    const pending = pendingDownloadCounts.get(key) || { count: 0, firstAt: now };
+    pending.count += 1;
+    pendingDownloadCounts.set(key, pending);
+    if (
+        pending.count < DOWNLOAD_COUNT_FLUSH_AT &&
+        now - pending.firstAt < DOWNLOAD_COUNT_FLUSH_MS
+    ) {
+        return false;
+    }
+    pendingDownloadCounts.delete(key);
+    const flush = (async () => {
+        const current = Number(await storageAdapter.get(key)) || 0;
+        await storageAdapter.put(key, current + pending.count);
+    })().catch((err) => console.error('[Download Count] Failed to update:', err));
+    if (context && typeof context.waitUntil === 'function') context.waitUntil(flush);
+    return true;
+}
+
+export function clearPendingDownloadCounts() {
+    pendingDownloadCounts.clear();
+}
+
+/**
+ * 内容 ETag：客户端带 If-None-Match 且内容未变时回 304，
+ * 省掉 200KB 级正文传输与后续日志/通知。哈希成本远低于重新生成。
+ */
+export function buildContentEtag(content) {
+    return `"${hashString(content)}"`;
+}
+
+export function isEtagMatch(request, etag) {
+    const header = request?.headers?.get?.('If-None-Match') || '';
+    if (!header) return false;
+    return header
+        .split(',')
+        .map((part) => part.trim().replace(/^W\//, ''))
+        .includes(etag);
 }
 
 // 优先走行级写入；D1 上直接 put(KV_KEY_PROFILES) 会写进 legacy 'main' 行，与行级数据打架
@@ -669,12 +721,26 @@ export async function handleMisubRequest(context) {
         await StorageFactory.getStorageType(env)
     );
     context.storage = storageAdapter;
-    const [settingsData, allMisubs, allProfiles] = await Promise.all([
+    // 只先读 settings + profiles：
+    // 旧实现每次请求无条件全量读 settings+subscriptions+profiles 三份大 JSON，
+    // 分组请求随后还要按 ID 再读一遍关联订阅。subscriptions 改为按需加载
+    // （仅 token 全量模式，或适配器不支持按 ID 查询时）。
+    // settings 直读（体积小，且 token/伪装开关需要最新值，不走 10 秒缓存）
+    const [settingsData, allProfiles] = await Promise.all([
         storageAdapter.get(KV_KEY_SETTINGS),
-        storageAdapter.getAllSubscriptions(),
         storageAdapter.getAllProfiles(),
     ]);
     const settings = settingsData || {};
+    let allMisubsPromise = null;
+    const loadAllMisubs = () => {
+        if (!allMisubsPromise) {
+            allMisubsPromise =
+                typeof storageAdapter.getAllSubscriptions === 'function'
+                    ? storageAdapter.getAllSubscriptions()
+                    : storageAdapter.get(KV_KEY_SUBS).then((res) => res || []);
+        }
+        return allMisubsPromise;
+    };
 
     // 自动迁移旧版 profile ID（去除 'profile_' 前缀）
     // 并为存量订阅组补齐 linkId（= 原 id），保证升级后旧订阅链接不断
@@ -704,7 +770,12 @@ export async function handleMisubRequest(context) {
 
     console.log(`[MiSub Logic] isBrowser: ${isBrowser}, Disguise: ${config.disguise?.enabled}`);
 
-    const isAuthenticated = await authMiddleware(request, env);
+    // 鉴权要读会话密钥存储，只在伪装判定真正需要时才做；
+    // 普通客户端拉取（绝大多数请求）不再付这笔存储读。
+    const isAuthenticated =
+        config.disguise?.enabled && isBrowser && !url.searchParams.has('callback_token')
+            ? await authMiddleware(request, env)
+            : false;
 
     if (
         config.disguise?.enabled &&
@@ -807,7 +878,7 @@ export async function handleMisubRequest(context) {
                         ? await storageAdapter.getSubscriptionsByIds(
                               Array.from(new Set(relatedIds))
                           )
-                        : allMisubs;
+                        : await loadAllMisubs();
                 const misubMap = new Map(relatedSubs.map((item) => [item.id, item]));
 
                 // 1. Add subscriptions in order defined by profile
@@ -900,15 +971,7 @@ export async function handleMisubRequest(context) {
                 config.enableAccessLog
             ) {
                 try {
-                    const downloadCountKey = getProfileDownloadCountKey(profile);
-                    const currentCount = Number(await storageAdapter.get(downloadCountKey)) || 0;
-                    context.waitUntil(
-                        storageAdapter
-                            .put(downloadCountKey, currentCount + 1)
-                            .catch((err) =>
-                                console.error('[Download Count] Failed to update:', err)
-                            )
-                    );
+                    queueProfileDownloadCount(context, storageAdapter, profile);
                 } catch (err) {
                     // 计数失败不影响订阅服务
                     console.error('[Download Count] Error:', err);
@@ -930,7 +993,7 @@ export async function handleMisubRequest(context) {
                 new Response('Not Found', { status: 404 })
             );
         }
-        targetMisubs = allMisubs.filter((s) => s.enabled);
+        targetMisubs = (await loadAllMisubs()).filter((s) => s.enabled);
         initEngineFlags(null);
     }
 
@@ -1268,6 +1331,8 @@ export async function handleMisubRequest(context) {
             trafficNodes: config.enableTrafficNode === true,
             rules: buildRulesCacheFingerprint(currentProfile, config),
         },
+        // URL 覆盖参数的结果只服务本次请求，禁止与普通请求合并刷新。
+        coalesceKey: urlNodeOverrides ? null : undefined,
     });
 
     console.log(`[MiSub Nodes] Count/Length: ${combinedNodeList ? combinedNodeList.length : 0}`);
@@ -1473,6 +1538,12 @@ export async function handleMisubRequest(context) {
         Object.entries(cacheHeaders).forEach(([key, value]) => {
             headers[key] = value;
         });
+        const base64Content = base64EncodeUtf8(contentToEncode);
+        const base64Etag = buildContentEtag(base64Content);
+        headers.ETag = base64Etag;
+        if (isEtagMatch(request, base64Etag)) {
+            return new Response(null, { status: 304, headers });
+        }
 
         // [Deferred Logging] Log Success for Base64 (Direct Return)
         if (!url.searchParams.has('callback_token') && !shouldSkipLogging) {
@@ -1508,7 +1579,7 @@ export async function handleMisubRequest(context) {
             }
         }
 
-        return new Response(base64EncodeUtf8(contentToEncode), { headers });
+        return new Response(base64Content, { headers });
     }
 
     // [Subconverter API] URL 参数优先级高于全局/Profile 设置
@@ -1605,6 +1676,11 @@ export async function handleMisubRequest(context) {
 
             Object.entries(resultHeaders).forEach(([k, v]) => responseHeaders.set(k, v));
             Object.entries(cacheHeaders).forEach(([key, value]) => responseHeaders.set(key, value));
+            const contentEtag = buildContentEtag(finalContent || '');
+            responseHeaders.set('ETag', contentEtag);
+            if (isEtagMatch(request, contentEtag)) {
+                return new Response(null, { status: 304, headers: responseHeaders });
+            }
 
             if (!url.searchParams.has('callback_token') && !shouldSkipLogging) {
                 const clientIp =

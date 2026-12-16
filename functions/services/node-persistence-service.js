@@ -9,7 +9,7 @@
  */
 
 import { StorageFactory, SettingsCache, ensureD1Schema } from '../storage-adapter.js';
-import { fetchWithRetry } from './fetch-utils.js';
+import { fetchWithRetry, mapWithConcurrency } from './fetch-utils.js';
 import { buildFetchProxyUrl } from '../utils/fetch-proxy-utils.js';
 import { getProcessedUserAgent } from '../utils/format-utils.js';
 import {
@@ -22,7 +22,7 @@ import { isSuspiciousNodeCountDrop } from './node-cache-service.js';
 import { applySubscriptionTransforms } from './subscription-node-transform.js';
 import { KV_KEY_SETTINGS } from '../modules/config.js';
 
-const DEFAULT_FETCH_TIMEOUT_MS = 18000;
+const DEFAULT_FETCH_TIMEOUT_MS = 12000;
 const DEFAULT_REFRESH_LIMIT = 2;
 const LAZY_INIT_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 
@@ -138,16 +138,22 @@ async function fetchRawNodesForSubscription(sub = {}, options = {}) {
             maxRetries: 1,
             allowPrivateSubscriptionUrls: options.allowPrivateSubscriptionUrls === true,
             timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
+            maxBytes: 8 * 1024 * 1024,
         }
     );
     if (!response.ok) {
+        try {
+            await response.body?.cancel();
+        } catch (_) {
+            /* 忽略 */
+        }
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
     }
 
     const buffer = await readResponseArrayBufferWithLimit(response);
     let text = new TextDecoder('utf-8').decode(buffer);
     let parsed = parseNodeList(text, { plusAsSpace: Boolean(sub.plusAsSpace) });
-    if (parsed.length === 0) {
+    if (parsed.length === 0 && buffer.byteLength <= 2 * 1024 * 1024) {
         const base64Fallback = encodeArrayBufferToBase64(buffer);
         parsed = parseNodeList(base64Fallback, { plusAsSpace: Boolean(sub.plusAsSpace) });
     }
@@ -247,8 +253,7 @@ export async function refreshSubscriptionSnapshot(env, sub = {}, { reason = 'acc
         try {
             const refreshSettings = (await SettingsCache.get(env).catch(() => null)) || {};
             const { nodes: rawNodes, userInfo } = await fetchRawNodesForSubscription(sub, {
-                allowPrivateSubscriptionUrls:
-                    refreshSettings.allowPrivateSubscriptionUrls === true,
+                allowPrivateSubscriptionUrls: refreshSettings.allowPrivateSubscriptionUrls === true,
             });
 
             // 机场订阅是唯一数据来源入口：入库前先按该订阅的设置做算子链 + include/exclude，
@@ -270,9 +275,8 @@ export async function refreshSubscriptionSnapshot(env, sub = {}, { reason = 'acc
             // 策略 C 失效候选）；快照本身保留完整节点，恢复黑名单后无需等刷新。
             let refreshSummary = null;
             try {
-                const { loadInspectionContext, syncRefreshForSource } = await import(
-                    '../modules/inspection/inspection-service.js'
-                );
+                const { loadInspectionContext, syncRefreshForSource } =
+                    await import('../modules/inspection/inspection-service.js');
                 const ctx = await loadInspectionContext(env);
                 let previousNodes = [];
                 try {
@@ -342,9 +346,8 @@ export async function refreshSubscriptionSnapshot(env, sub = {}, { reason = 'acc
             }
             // 刷新失败：只记 guard 摘要，绝不清理黑名单/基线
             try {
-                const { loadInspectionContext, syncRefreshForSource } = await import(
-                    '../modules/inspection/inspection-service.js'
-                );
+                const { loadInspectionContext, syncRefreshForSource } =
+                    await import('../modules/inspection/inspection-service.js');
                 const ctx = await loadInspectionContext(env);
                 await syncRefreshForSource(ctx, {
                     subscription: sub,
@@ -366,7 +369,9 @@ export async function decorateSubscriptionsWithSnapshots(env, subscriptions = []
     const store = StorageFactory.createNodeStore(env);
     if (!store) return subscriptions;
     try {
-        const rows = await store.listSnapshotsFor(subscriptions.map((item) => item?.id).filter(Boolean));
+        const rows = await store.listSnapshotsFor(
+            subscriptions.map((item) => item?.id).filter(Boolean)
+        );
         const byId = new Map(rows.map((row) => [row.subscription_id, row]));
         return subscriptions.map((sub) => {
             if (!sub?.id) return sub;
@@ -412,7 +417,10 @@ export async function maybeRefreshDueNodes(context, subscriptions = null, option
 
     let candidates = subscriptions;
     if (!Array.isArray(candidates)) {
-        const storageAdapter = StorageFactory.createAdapter(env, await StorageFactory.getStorageType(env));
+        const storageAdapter = StorageFactory.createAdapter(
+            env,
+            await StorageFactory.getStorageType(env)
+        );
         candidates =
             typeof storageAdapter.getAllSubscriptions === 'function'
                 ? await storageAdapter.getAllSubscriptions()
@@ -456,14 +464,16 @@ export async function maybeRefreshDueNodes(context, subscriptions = null, option
     const scheduledSubs = dueSubs.slice(0, limit);
     if (scheduledSubs.length === 0) return { scheduled: 0, skipped: true, reason: 'not-due' };
 
-    const tasks = scheduledSubs.map((sub) =>
-        refreshSubscriptionSnapshot(env, sub, { reason: options.reason || 'access' }).catch((error) => ({
-            success: false,
-            subscriptionId: sub.id,
-            error: error?.message || String(error),
-        }))
+    // 限并发 3：maxCount 被调大时也不无界并行拉全部到期机场。
+    const batch = mapWithConcurrency(scheduledSubs, 3, (sub) =>
+        refreshSubscriptionSnapshot(env, sub, { reason: options.reason || 'access' }).catch(
+            (error) => ({
+                success: false,
+                subscriptionId: sub.id,
+                error: error?.message || String(error),
+            })
+        )
     );
-    const batch = Promise.all(tasks);
     if (typeof context?.waitUntil === 'function' && !options.awaitRun) {
         context.waitUntil(batch);
         return { scheduled: scheduledSubs.length, async: true, reason: options.reason || 'access' };
@@ -512,7 +522,10 @@ function normalizeBackfillState(settings = {}) {
 
 async function readSettingsForBackfill(env) {
     try {
-        const storageAdapter = StorageFactory.createAdapter(env, await StorageFactory.getStorageType(env));
+        const storageAdapter = StorageFactory.createAdapter(
+            env,
+            await StorageFactory.getStorageType(env)
+        );
         return (await storageAdapter.get(KV_KEY_SETTINGS)) || {};
     } catch {
         return {};
@@ -520,7 +533,10 @@ async function readSettingsForBackfill(env) {
 }
 
 async function writeBackfillState(env, settings, state) {
-    const storageAdapter = StorageFactory.createAdapter(env, await StorageFactory.getStorageType(env));
+    const storageAdapter = StorageFactory.createAdapter(
+        env,
+        await StorageFactory.getStorageType(env)
+    );
     const nextSettings = { ...settings, nodePersistenceBackfill: state };
     await storageAdapter.put(KV_KEY_SETTINGS, nextSettings);
     SettingsCache.clear();
@@ -555,7 +571,10 @@ export async function startNodeBackfill(env, { requestUrl = '' } = {}) {
         console.warn('[NodePersistence] ensure schema failed:', error?.message || error);
     }
 
-    const storageAdapter = StorageFactory.createAdapter(env, await StorageFactory.getStorageType(env));
+    const storageAdapter = StorageFactory.createAdapter(
+        env,
+        await StorageFactory.getStorageType(env)
+    );
     const subscriptions =
         typeof storageAdapter.getAllSubscriptions === 'function'
             ? await storageAdapter.getAllSubscriptions()
@@ -577,7 +596,10 @@ export async function startNodeBackfill(env, { requestUrl = '' } = {}) {
 /**
  * 跑一批；还有剩余就用内部接口自触发下一批（页面关掉也能继续）。
  */
-export async function runNextBackfillBatch(env, { requestUrl = '', state: providedState = null } = {}) {
+export async function runNextBackfillBatch(
+    env,
+    { requestUrl = '', state: providedState = null } = {}
+) {
     if (!env?.MISUB_DB) return { ran: 0, done: true, reason: 'no-d1' };
     const settings = await readSettingsForBackfill(env);
     if (!isNodePersistenceEnabled(env, settings)) {
@@ -590,7 +612,10 @@ export async function runNextBackfillBatch(env, { requestUrl = '', state: provid
         return { ran: 0, done: true, reason: 'chain-limit' };
     }
 
-    const storageAdapter = StorageFactory.createAdapter(env, await StorageFactory.getStorageType(env));
+    const storageAdapter = StorageFactory.createAdapter(
+        env,
+        await StorageFactory.getStorageType(env)
+    );
     const subscriptions =
         typeof storageAdapter.getAllSubscriptions === 'function'
             ? await storageAdapter.getAllSubscriptions()
@@ -599,14 +624,13 @@ export async function runNextBackfillBatch(env, { requestUrl = '', state: provid
 
     const batchIds = state.pendingIds.slice(0, BACKFILL_BATCH_SIZE);
     const batchSubs = batchIds.map((id) => byId.get(id)).filter(Boolean);
-    const results = await Promise.all(
-        batchSubs.map((sub) =>
-            refreshSubscriptionSnapshot(env, sub, { reason: 'backfill' }).catch((error) => ({
-                success: false,
-                subscriptionId: sub.id,
-                error: error?.message || String(error),
-            }))
-        )
+    // 每批 6 个但限并发 3：注释里写的「并发 4」旧实现其实是 6 全并行。
+    const results = await mapWithConcurrency(batchSubs, 3, (sub) =>
+        refreshSubscriptionSnapshot(env, sub, { reason: 'backfill' }).catch((error) => ({
+            success: false,
+            subscriptionId: sub.id,
+            error: error?.message || String(error),
+        }))
     );
 
     const remaining = state.pendingIds.filter((id) => !batchIds.includes(id));
@@ -633,7 +657,12 @@ export async function runNextBackfillBatch(env, { requestUrl = '', state: provid
         }
     }
 
-    return { ran: batchSubs.length, done: remaining.length === 0, remaining: remaining.length, results };
+    return {
+        ran: batchSubs.length,
+        done: remaining.length === 0,
+        remaining: remaining.length,
+        results,
+    };
 }
 
 function triggerNextBackfillHop(requestUrl, token) {

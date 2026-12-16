@@ -16,6 +16,7 @@
  * GET  /node-inspection/tasks/:id
  * POST /node-inspection/tasks/:id/cancel
  * POST /node-inspection/tasks/:id/retry
+ * POST /node-inspection/tasks/:id/continue  （分片续跑一片，游标=pending 项）
  * GET  /node-inspection/history?fingerprint=
  * GET  /node-inspection/refresh-history
  * POST /node-inspection/refresh-policy      {subscriptionId, policy}
@@ -52,8 +53,10 @@ import {
     enqueueBatchTask,
     requestTaskCancel,
     retryTask,
+    taskHasMore,
     upsertTask,
 } from './batch-tasks.js';
+import { checkChunkSize, effectiveConcurrency } from './subrequest-budget.js';
 import {
     loadRefreshHistoryState,
     loadTaskState,
@@ -81,9 +84,13 @@ async function readBody(request) {
 }
 
 async function rateLimitCheck(request, env) {
+    // 客户端分片顺序调用（每片至多 checkChunkSize 个节点），
+    // 400 节点约 50 个请求；限速按请求数放宽，滥用由单请求
+    // 节点上限 + 管理员鉴权兜底。旧值 30/分钟会让大批量分片
+    // 中途 429 卡住。
     const result = await checkAndRecordRateLimit(request, env, {
         prefix: 'node-inspection',
-        limit: 30,
+        limit: 300,
         windowMs: 60 * 1000,
     });
     return result.allowed
@@ -153,7 +160,7 @@ async function resolveNodeRefs(ctx, refs, inventoryByFingerprint) {
     return resolved;
 }
 
-export async function handleNodeInspectionRequest(request, env, context, path) {
+export async function handleNodeInspectionRequest(request, env, _context, path) {
     const method = request.method;
     const ctx = await loadInspectionContext(env);
 
@@ -293,9 +300,16 @@ export async function handleNodeInspectionRequest(request, env, context, path) {
             )
                 ? body.type
                 : 'entry-ip';
-            const inventory = await collectNodeInventory(env, ctx);
-            const byFingerprint = new Map(inventory.map((node) => [node.fingerprint, node]));
             const refs = body.nodes || body.fingerprints || [];
+            // 全部引用带 url（手动节点分片调用）时无需收集全量清单：
+            // 旧实现每请求给全部机场+手动节点算指纹并逐订阅读快照/
+            // 缓存，子请求与 CPU（1102）都耗在这里。仅指纹引用才收集。
+            const allUrlRefs =
+                Array.isArray(refs) &&
+                refs.length > 0 &&
+                refs.every((ref) => typeof ref?.url === 'string' && ref.url.trim());
+            const inventory = allUrlRefs ? [] : await collectNodeInventory(env, ctx);
+            const byFingerprint = new Map(inventory.map((node) => [node.fingerprint, node]));
             const nodes = (await resolveNodeRefs(ctx, refs, byFingerprint)).filter(
                 (node) => node.url
             );
@@ -312,12 +326,18 @@ export async function handleNodeInspectionRequest(request, env, context, path) {
                     400
                 );
             }
-            const useAsync = body.async === true || nodes.length > 20;
+            // 单请求只跑一片（Workers 免费版 50 子请求/请求，含
+            // waitUntil；旧实现整批 waitUntil 约 10 节点就耗尽预算，
+            // 任务卡死 running）。超片或显式 async → 建任务跑第一片，
+            // 剩余 pending 由 POST /tasks/:id/continue 逐片续跑
+            // （绑定 Queues 时由队列消费者逐片重投）。
+            const chunkSize = checkChunkSize(type);
+            const useAsync = body.async === true || nodes.length > chunkSize;
             if (useAsync) {
                 const task = createBatchTask({
                     type,
                     items: nodes,
-                    concurrency: ctx.nodeInspection.concurrency,
+                    concurrency: effectiveConcurrency(ctx.nodeInspection.concurrency, nodes.length),
                     maxRetries: ctx.nodeInspection.batch.maxRetries,
                     timeoutMs:
                         type === 'real-proxy' || type === 'streaming'
@@ -332,11 +352,9 @@ export async function handleNodeInspectionRequest(request, env, context, path) {
                     reason: 'queue-error',
                 }));
                 if (!queued.queued) {
-                    const run = runInspectionTask(env, task, { ctx }).catch((error) =>
+                    await runInspectionTask(env, task, { ctx }).catch((error) =>
                         console.warn('[NodeInspection] batch task failed:', error?.message || error)
                     );
-                    if (context && typeof context.waitUntil === 'function') context.waitUntil(run);
-                    else await run;
                 }
                 return createJsonResponse({
                     success: true,
@@ -344,6 +362,10 @@ export async function handleNodeInspectionRequest(request, env, context, path) {
                         taskId: task.id,
                         status: task.status,
                         total: task.total,
+                        completed: task.completed,
+                        succeeded: task.succeeded,
+                        failed: task.failed,
+                        hasMore: taskHasMore(task),
                         queued: queued.queued,
                     },
                 });
@@ -354,20 +376,62 @@ export async function handleNodeInspectionRequest(request, env, context, path) {
                     : type === 'real-proxy' || type === 'streaming'
                       ? checkRealProxy
                       : checkLightweight;
-            // 同步小批量也按并发上限并行，避免逐个 DoH/情报请求串行超时；
-            // 状态写入在 checker 内串行化到同一 ctx 对象（JS 单线程安全）
+            const itemTimeoutMs =
+                (type === 'real-proxy' || type === 'streaming'
+                    ? ctx.nodeInspection.realChecker.timeoutMs
+                    : ctx.nodeInspection.timeoutMs) + 2000;
+            // 同步分片按并发上限并行（钳到 Workers 出站连接上限）；
+            // 单项超时兜底，单个节点卡住不拖死整片响应。
             const results = new Array(nodes.length);
             let cursor = 0;
             const lanes = Array.from(
-                { length: Math.min(ctx.nodeInspection.concurrency, nodes.length) },
+                { length: effectiveConcurrency(ctx.nodeInspection.concurrency, nodes.length) },
                 async () => {
                     while (cursor < nodes.length) {
                         const index = cursor;
                         cursor += 1;
-                        results[index] = await checker(ctx, nodes[index], {
-                            force: body.force === true,
-                            persist: false,
-                        });
+                        const node = nodes[index];
+                        let timer;
+                        try {
+                            results[index] = await Promise.race([
+                                checker(ctx, node, {
+                                    force: body.force === true,
+                                    persist: false,
+                                }),
+                                new Promise((_, reject) => {
+                                    timer = setTimeout(
+                                        () =>
+                                            reject(
+                                                Object.assign(new Error('item-timeout'), {
+                                                    code: 'ITEM_TIMEOUT',
+                                                })
+                                            ),
+                                        itemTimeoutMs
+                                    );
+                                }),
+                            ]);
+                        } catch (error) {
+                            const timedOut = error?.code === 'ITEM_TIMEOUT';
+                            results[index] =
+                                type === 'entry-ip'
+                                    ? {
+                                          fingerprint: node.fingerprint,
+                                          status: 'error',
+                                          error: timedOut ? 'timeout' : 'check-failed',
+                                      }
+                                    : {
+                                          fingerprint: node.fingerprint,
+                                          result: {
+                                              outcome: 'failed',
+                                              failureType: timedOut ? 'timeout' : 'unknown',
+                                              latencyMs: null,
+                                          },
+                                          availability: null,
+                                          autoExcluded: false,
+                                      };
+                        } finally {
+                            clearTimeout(timer);
+                        }
                     }
                 }
             );
@@ -384,7 +448,9 @@ export async function handleNodeInspectionRequest(request, env, context, path) {
             });
         }
 
-        const taskMatch = path.match(/^\/node-inspection\/tasks\/([^/]+)(\/(cancel|retry))?$/);
+        const taskMatch = path.match(
+            /^\/node-inspection\/tasks\/([^/]+)(\/(cancel|retry|continue))?$/
+        );
         if (taskMatch) {
             const taskId = decodeURIComponent(taskMatch[1]);
             const action = taskMatch[3] || null;
@@ -412,20 +478,42 @@ export async function handleNodeInspectionRequest(request, env, context, path) {
                         queued: false,
                     }));
                     if (!queued.queued) {
-                        const run = runInspectionTask(env, result.task, { ctx }).catch((error) =>
+                        await runInspectionTask(env, result.task, { ctx }).catch((error) =>
                             console.warn(
                                 '[NodeInspection] task retry failed:',
                                 error?.message || error
                             )
                         );
-                        if (context && typeof context.waitUntil === 'function')
-                            context.waitUntil(run);
-                        else await run;
                     }
                 }
                 return createJsonResponse({
                     success: true,
-                    data: { task: result.task, retried: result.retried },
+                    data: {
+                        task: result.task,
+                        retried: result.retried,
+                        hasMore: taskHasMore(result.task),
+                    },
+                });
+            }
+            if (action === 'continue' && method === 'POST') {
+                // 分片续跑：本请求只推进一片（独立子请求预算），
+                // 调用方看 hasMore 决定是否再调。终态任务直接返回；
+                // 已请求取消的任务跑一遍收尾把 pending 标 cancelled。
+                const limited = await rateLimitCheck(request, env);
+                if (limited) return limited;
+                const task = taskState.tasks.find((item) => item.id === taskId);
+                if (!task) return createErrorResponse('Task not found', 404);
+                if (taskHasMore(task)) {
+                    await runInspectionTask(env, task, { ctx }).catch((error) =>
+                        console.warn(
+                            '[NodeInspection] task continue failed:',
+                            error?.message || error
+                        )
+                    );
+                }
+                return createJsonResponse({
+                    success: true,
+                    data: { task, hasMore: taskHasMore(task) },
                 });
             }
             return createErrorResponse('Method Not Allowed', 405);
@@ -527,6 +615,10 @@ export async function handleInspectionQueueBatch(batch, env) {
                 continue;
             }
             await runInspectionTask(env, task, { ctx });
+            // 每条消息只跑一片（独立子请求预算），还有 pending 就重投
+            if (taskHasMore(task) && !task.cancelRequested) {
+                await enqueueBatchTask(env, task);
+            }
             message.ack?.();
         } catch (error) {
             console.warn('[NodeInspection] queue message failed:', error?.message || error);

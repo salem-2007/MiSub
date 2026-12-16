@@ -9,6 +9,7 @@ import { DEFAULT_NODE_INSPECTION_SETTINGS } from './inspection/inspection-settin
 export const KV_KEY_SUBS = 'misub_subscriptions_v1';
 export const KV_KEY_PROFILES = 'misub_profiles_v1';
 export const KV_KEY_GUESTBOOK = 'misub_guestbook_v1';
+export const KV_KEY_PUBLIC_VISIT = 'misub_public_visit_v1';
 export const KV_KEY_SETTINGS = 'worker_settings_v1';
 
 // Auth
@@ -142,6 +143,12 @@ export const DEFAULT_SETTINGS = {
     guestbook: {
         enabled: true,
         allowAnonymous: true,
+    },
+    // 公开页附加功能：复制后 Star 弹窗 / 访问地区与人数计数 / 龙娘看板娘（默认全开）
+    publicPageExtras: {
+        starPromptEnabled: true,
+        visitCounterEnabled: true,
+        mascotEnabled: true,
     },
     // 自定义公开页设置
     customPage: {

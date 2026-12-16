@@ -5,6 +5,12 @@
 
 import { StorageFactory } from '../../storage-adapter.js';
 import {
+    getCachedPublicBody,
+    setCachedPublicBody,
+    clearPublicBodyCache,
+    cacheOwnerKey,
+} from '../subscription/output-cache.js';
+import {
     createJsonResponse,
     createErrorResponse,
     JSON_BODY_LIMITS,
@@ -63,7 +69,21 @@ async function removeGuestbookMessage(storageAdapter, id) {
  * 获取公开留言列表
  * 仅返回 isVisible 为 true 的留言
  */
+const guestbookCacheKey = (env) => `public-guestbook:${cacheOwnerKey(env)}`;
+
 export async function handleGuestbookGet(env) {
+    // 公开留言列表缓存 30 秒：旧实现每次按索引逐条读 KV（N+2 次读），
+    // 公开页一刷新就是一串存储请求。新留言/管理操作时主动清缓存。
+    const cachedBody = getCachedPublicBody(guestbookCacheKey(env));
+    if (cachedBody) {
+        return new Response(cachedBody, {
+            headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'public, max-age=30',
+                'X-MiSub-Cache': 'HIT',
+            },
+        });
+    }
     try {
         const storageAdapter = await getStorageAdapter(env);
         const [messages, settings] = await Promise.all([
@@ -88,6 +108,7 @@ export async function handleGuestbookGet(env) {
         const publicMessages = messages
             .filter((msg) => msg.isVisible)
             .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+            .slice(0, 200)
             .map((msg) => ({
                 id: msg.id,
                 nickname: msg.nickname,
@@ -99,11 +120,19 @@ export async function handleGuestbookGet(env) {
                 replyAt: msg.replyAt,
             }));
 
-        return createJsonResponse({
+        const body = JSON.stringify({
             success: true,
             data: publicMessages,
             config: {
                 enabled: true,
+            },
+        });
+        setCachedPublicBody(guestbookCacheKey(env), body, 30 * 1000);
+        return new Response(body, {
+            headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'public, max-age=30',
+                'X-MiSub-Cache': 'MISS',
             },
         });
     } catch (e) {
@@ -169,6 +198,7 @@ export async function handleGuestbookPost(request, env) {
 
         // 保存
         await persistGuestbookMessage(storageAdapter, newMessage);
+        clearPublicBodyCache('public-guestbook:');
 
         // 发送通知给管理员
         try {
@@ -266,6 +296,7 @@ export async function handleGuestbookManageAction(request, env) {
         if (action !== 'delete') {
             await persistGuestbookMessage(storageAdapter, updatedMessage);
         }
+        clearPublicBodyCache('public-guestbook:');
 
         return createJsonResponse({
             success: true,

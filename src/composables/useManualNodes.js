@@ -18,17 +18,16 @@ import {
 import { t } from '../i18n/index.js';
 import {
     runNodeCheck,
-    fetchInspectionTask,
     cancelInspectionTask,
     fetchInspectionNodes,
     fetchNodeInspectionSettings,
 } from '../lib/node-inspection-api.js';
 import {
+    chunkCheckNodes,
     intelFromEntryResult,
     intelFromAvailabilityResult,
     mergeNodeIntel,
     realCheckerStatus,
-    taskProgress,
 } from '../utils/node-inspection.js';
 
 export function useManualNodes(markDirty) {
@@ -169,7 +168,9 @@ export function useManualNodes(markDirty) {
 
     // 重命名：只改 name，URL/凭据不变，稳定指纹（不含名称）与黑名单身份不受影响
     function renameNode(nodeId, name) {
-        const trimmed = String(name || '').trim().slice(0, 120);
+        const trimmed = String(name || '')
+            .trim()
+            .slice(0, 120);
         if (!trimmed) return false;
         const node = manualNodes.value.find((n) => n.id === nodeId);
         if (!node || node.name === trimmed) return false;
@@ -453,11 +454,13 @@ export function useManualNodes(markDirty) {
     // --- 后端节点检测（/api/node-inspection/check） ---
     // IP 质量=entry-ip；可用性=真实检测服务已配置时 real-proxy，否则 lightweight
     // （只证明入口可达，不冒充代理可用）；全部检测延迟=latency（轻量）。
-    // 小批量同步返回结果直接写 intel；大批量走异步任务，轮询进度、可取消，
-    // 完成后从节点清单回填 intel。
+    // 按分片顺序调用（每片一个独立请求、独立 Workers 子请求预算，
+    // 见 utils/node-inspection.js 的 CHECK_CHUNK_SIZES），逐片回填
+    // intel/延迟并更新进度；旧实现整批一次调用走服务端 waitUntil，
+    // 约 10 节点耗尽免费版 50 子请求后任务卡死 running。
     const inspectionTask = ref(null);
     const inspectionBusy = ref('');
-    let inspectionPollToken = 0;
+    let inspectionCancelRequested = false;
 
     function applyIntelPatch(nodeId, patch) {
         if (!nodeId || !patch) return;
@@ -538,7 +541,8 @@ export function useManualNodes(markDirty) {
                                       : status === 'unsupported'
                                         ? 'unsupported'
                                         : undefined,
-                            latencyMs: inspection.latencyMs ?? inspection.availability?.lastLatencyMs,
+                            latencyMs:
+                                inspection.latencyMs ?? inspection.availability?.lastLatencyMs,
                             checkedAt:
                                 inspection.availability?.lastCheckedAt || inspection.updatedAt,
                             exitIp: inspection.exit?.ip,
@@ -560,23 +564,16 @@ export function useManualNodes(markDirty) {
         return true;
     }
 
-    async function pollInspectionTask(taskId, token) {
-        for (let attempt = 0; attempt < 600; attempt += 1) {
-            if (token !== inspectionPollToken) return null;
-            const result = await fetchInspectionTask(taskId);
-            if (!result.success || !result.data) return null;
-            inspectionTask.value = result.data;
-            if (!taskProgress(result.data).running) return result.data;
-            await new Promise((resolve) => setTimeout(resolve, 900));
-        }
-        return inspectionTask.value;
-    }
-
     async function cancelInspection() {
+        // 分片模式：置标志，当前片跑完后停止发下一片（已完成片的结果保留）
+        inspectionCancelRequested = true;
         const task = inspectionTask.value;
-        if (!task?.id) return;
-        const result = await cancelInspectionTask(task.id);
-        if (result.success && result.data) inspectionTask.value = result.data;
+        if (task?.id) {
+            const result = await cancelInspectionTask(task.id);
+            if (result.success && result.data) inspectionTask.value = result.data;
+        } else if (task) {
+            inspectionTask.value = { ...task, cancelRequested: true };
+        }
         showToast(t('nodeCard.checkCancelled'), 'info');
     }
 
@@ -586,67 +583,79 @@ export function useManualNodes(markDirty) {
             showToast(t('manualNodes.noNodesToDelete'), 'info');
             return null;
         }
-        let type = kind === 'ip-quality' ? 'entry-ip' : kind === 'latency' ? 'latency' : 'lightweight';
+        let type =
+            kind === 'ip-quality' ? 'entry-ip' : kind === 'latency' ? 'latency' : 'lightweight';
         if (kind === 'availability') {
             const settingsResult = await fetchNodeInspectionSettings();
-            if (
-                settingsResult.success &&
-                realCheckerStatus(settingsResult.data) === 'configured'
-            ) {
+            if (settingsResult.success && realCheckerStatus(settingsResult.data) === 'configured') {
                 type = 'real-proxy';
             }
         }
         inspectionBusy.value = kind;
+        inspectionCancelRequested = false;
         if (kind === 'latency') {
             pingingNodes.value = new Set(nodes.map((n) => n.id));
         }
+        const progress = {
+            id: null,
+            type,
+            status: 'running',
+            total: nodes.length,
+            completed: 0,
+            succeeded: 0,
+            failed: 0,
+            cancelRequested: false,
+        };
+        inspectionTask.value = { ...progress };
+        const summary = { ok: 0, notConfigured: 0, failed: 0 };
+        let lastError = '';
         try {
-            const result = await runNodeCheck({
-                type,
-                nodes: nodes.map((node) => ({
-                    url: node.url,
-                    name: node.name || '',
-                    origin: 'manual',
-                    sourceId: node.id,
-                    sourceName: node.name || '',
-                })),
-            });
-            if (!result.success) {
-                showToast(result.error || t('nodeCard.checkFailed'), 'error');
-                return null;
-            }
-            if (result.data?.taskId) {
-                const token = ++inspectionPollToken;
-                inspectionTask.value = {
-                    id: result.data.taskId,
+            // 顺序分片（不并行发片：服务端每片落盘整份检测状态，
+            // 并行会互相覆盖；顺序也能保证进度/取消语义简单）
+            for (const chunk of chunkCheckNodes(nodes, type)) {
+                if (inspectionCancelRequested) break;
+                const result = await runNodeCheck({
                     type,
-                    status: result.data.status || 'queued',
-                    total: result.data.total || nodes.length,
-                    completed: 0,
-                    succeeded: 0,
-                    failed: 0,
-                };
-                showToast(t('nodeCard.checkTaskStarted', { count: nodes.length }), 'info');
-                const task = await pollInspectionTask(result.data.taskId, token);
-                await hydrateNodeIntel();
-                if (task?.status === 'cancelled') {
-                    showToast(t('nodeCard.checkCancelled'), 'info');
-                } else if (task) {
-                    showToast(
-                        t('nodeCard.checkTaskDone', {
-                            succeeded: task.succeeded || 0,
-                            failed: task.failed || 0,
-                        }),
-                        task.failed ? 'info' : 'success'
-                    );
+                    nodes: chunk.map((node) => ({
+                        url: node.url,
+                        name: node.name || '',
+                        origin: 'manual',
+                        sourceId: node.id,
+                        sourceName: node.name || '',
+                    })),
+                });
+                if (!result.success || !Array.isArray(result.data?.results)) {
+                    // 单片失败只记这片，继续下一片，不整批放弃
+                    lastError = result.error || t('nodeCard.checkFailed');
+                    summary.failed += chunk.length;
+                    progress.failed += chunk.length;
+                } else {
+                    const chunkSummary = applyCheckResults(type, chunk, result.data.results);
+                    summary.ok += chunkSummary.ok;
+                    summary.notConfigured += chunkSummary.notConfigured;
+                    summary.failed += chunkSummary.failed;
+                    progress.succeeded += chunkSummary.ok + chunkSummary.notConfigured;
+                    progress.failed += chunkSummary.failed;
                 }
-                return task;
+                progress.completed += chunk.length;
+                inspectionTask.value = { ...progress };
+                if (kind === 'latency') {
+                    const remaining = new Set(pingingNodes.value);
+                    for (const node of chunk) remaining.delete(node.id);
+                    pingingNodes.value = remaining;
+                }
             }
-            const summary = applyCheckResults(type, nodes, result.data?.results || []);
-            if (summary.notConfigured > 0 && summary.ok === 0) {
+            progress.status = inspectionCancelRequested ? 'cancelled' : 'completed';
+            progress.cancelRequested = inspectionCancelRequested;
+            inspectionTask.value = { ...progress };
+            if (inspectionCancelRequested) {
+                // 取消提示已在 cancelInspection 发出
+            } else if (summary.notConfigured > 0 && summary.ok === 0 && summary.failed === 0) {
                 showToast(t('nodeCard.checkNotConfigured'), 'info');
-            } else if (kind === 'latency') {
+            } else if (kind === 'latency' && summary.failed === 0) {
                 showToast(t('manualNodes.pingCompleted', { count: nodes.length }), 'success');
+            } else if (summary.ok === 0 && summary.failed > 0 && lastError) {
+                showToast(lastError, 'error');
             } else {
                 showToast(
                     t('nodeCard.checkDone', {

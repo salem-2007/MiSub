@@ -172,3 +172,46 @@ export function stripHtml(text) {
 export function callbackBytes(data) {
     return new TextEncoder().encode(String(data ?? '')).length;
 }
+
+/**
+ * Markdown -> Telegram HTML（AI/自然语言回复用）。
+ * 支持粗体/斜体/删除线/行内代码/代码块/标题/列表/引用/链接/表格行；
+ * 先转义再转换，代码内容不参与格式化，链接仅 http(s)。
+ */
+export function markdownToTelegramHtml(markdown) {
+    const placeholders = [];
+    const stash = (html) => {
+        placeholders.push(html);
+        return `\u0000${placeholders.length - 1}\u0000`;
+    };
+    let text = String(markdown ?? '');
+    text = text.replace(/```[^\n]*\n?([\s\S]*?)```/g, (_, code) =>
+        stash(`<pre>${esc(code.replace(/\n$/, ''))}</pre>`)
+    );
+    text = text.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${esc(code)}</code>`));
+    const lines = text.split('\n').map((line) => {
+        let value = esc(line);
+        if (/^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(line) && line.includes('-')) return '';
+        if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) return CARD_DIVIDER;
+        const heading = value.match(/^\s*#{1,6}\s+(.*)$/);
+        if (heading) value = `<b>${heading[1]}</b>`;
+        const quote = value.match(/^\s*&gt;\s?(.*)$/);
+        if (quote) value = `<blockquote>${quote[1]}</blockquote>`;
+        value = value.replace(/^(\s*)[-*+]\s+/, '$1• ');
+        if (/^\s*\|.*\|\s*$/.test(line)) {
+            value = value.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim()).join(' · ');
+        }
+        value = value
+            .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>')
+            .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+            .replace(/__([^_]+)__/g, '<b>$1</b>')
+            .replace(/~~([^~]+)~~/g, '<s>$1</s>')
+            .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
+            .replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<i>$2</i>');
+        return value;
+    });
+    return lines
+        .join('\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/\u0000(\d+)\u0000/g, (_, i) => placeholders[Number(i)] ?? '');
+}

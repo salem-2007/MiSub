@@ -734,6 +734,55 @@ async function fingerprintWithKey(identity, key) {
 }
 
 /**
+ * 指纹 isolate 缓存：键 = 双路 FNV(节点行) + FNV(secret)，值只含指纹与
+ * 非凭据字段（协议/服务器/端口/名称），不存节点 URL 与凭据原文。
+ * 订阅输出过滤与公开预览会对同一批节点反复算指纹，命中时跳过
+ * 规范化解析 + HMAC（500 节点约 29ms -> 亚毫秒）。有界 LRU 防内存膨胀。
+ */
+const FINGERPRINT_CACHE_MAX = 4000;
+const fingerprintCache = new Map();
+
+function fnvHash(text) {
+    const str = String(text ?? '');
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193 ^ 0x9e3779b9;
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        h1 ^= code;
+        h1 = Math.imul(h1, 0x01000193) >>> 0;
+        h2 ^= code + i;
+        h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    return `${str.length.toString(36)}.${h1.toString(36)}.${h2.toString(36)}`;
+}
+
+function fingerprintCacheKey(input, secret) {
+    if (typeof input !== 'string' || !input) return null;
+    return `${secret ? fnvHash(secret) : 'nosecret'}|${fnvHash(input)}`;
+}
+
+function getCachedFingerprint(cacheKey) {
+    if (!cacheKey) return null;
+    const hit = fingerprintCache.get(cacheKey);
+    if (!hit) return null;
+    fingerprintCache.delete(cacheKey);
+    fingerprintCache.set(cacheKey, hit);
+    return hit;
+}
+
+function setCachedFingerprint(cacheKey, result) {
+    if (!cacheKey) return;
+    if (fingerprintCache.size >= FINGERPRINT_CACHE_MAX && !fingerprintCache.has(cacheKey)) {
+        fingerprintCache.delete(fingerprintCache.keys().next().value);
+    }
+    fingerprintCache.set(cacheKey, result);
+}
+
+export function clearFingerprintCache() {
+    fingerprintCache.clear();
+}
+
+/**
  * 计算单个节点指纹。
  * @param {string|Object} input
  * @param {string} [secret] 服务端密钥；缺失时降级 SHA-256（hmac:false）
@@ -755,15 +804,37 @@ export async function fingerprintNode(input, secret = '') {
     };
 }
 
-/** 批量指纹（只导入一次密钥）。返回与输入等长的数组。 */
+/**
+ * 批量指纹（只导入一次密钥）。返回与输入等长的数组。
+ * 性能：旧实现逐个 await HMAC，500 节点约 40ms 纯等待/调度开销，
+ * 是订阅生成链路的 CPU 热点之一。改为按规范化序列化去重后并行签名
+ * （同节点在预览的 nodes 与 subscriptions 两份列表里重复出现时只算一次）。
+ */
 export async function fingerprintNodes(inputs, secret = '') {
     const list = Array.isArray(inputs) ? inputs : [];
+    if (list.length === 0) return [];
+    const cacheKeys = list.map((input) => fingerprintCacheKey(input, secret));
+    const cachedResults = cacheKeys.map((cacheKey) => getCachedFingerprint(cacheKey));
+    if (cachedResults.every(Boolean)) return cachedResults;
     const key = secret ? await importHmacKey(secret) : null;
-    const results = [];
-    for (const input of list) {
-        const identity = normalizeNodeIdentity(input);
-        results.push({
-            fingerprint: await fingerprintWithKey(identity, key),
+    const identities = list.map((input, index) =>
+        cachedResults[index] ? null : normalizeNodeIdentity(input)
+    );
+    const uniqueSerialized = [
+        ...new Set(identities.filter(Boolean).map((identity) => identity.serialized)),
+    ];
+    const fingerprintBySerialized = new Map(
+        await Promise.all(
+            uniqueSerialized.map(async (serialized) => [
+                serialized,
+                await fingerprintWithKey({ serialized }, key),
+            ])
+        )
+    );
+    return identities.map((identity, index) => {
+        if (!identity) return cachedResults[index];
+        const result = {
+            fingerprint: fingerprintBySerialized.get(identity.serialized),
             confidence: identity.confidence,
             protocol: identity.protocol,
             server: identity.server,
@@ -772,7 +843,8 @@ export async function fingerprintNodes(inputs, secret = '') {
             credentialPresent: identity.credentialPresent,
             hmac: Boolean(key),
             version: IDENTITY_VERSION,
-        });
-    }
-    return results;
+        };
+        setCachedFingerprint(cacheKeys[index], result);
+        return result;
+    });
 }

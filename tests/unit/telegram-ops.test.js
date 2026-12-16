@@ -218,7 +218,7 @@ describe('AI ops layer', () => {
         expect(expiring.text).toContain('机场A');
         const unknown = await handleAiOpsMessage(ctx, '帮我写首诗');
         expect(unknown.text).toContain('尚未配置 AI');
-        expect(unknown.text).toContain('/status');
+        expect(unknown.text).toContain('菜单按钮');
     });
 
     it('masks links before sending to AI and restores them locally for add tool', async () => {
@@ -330,7 +330,7 @@ describe('AI ops layer', () => {
             fetchImpl: vi.fn(async () => new Response('oops', { status: 500 })),
         });
         const result = await handleAiOpsMessage(ctx, '看看状态');
-        expect(result.text).toContain('改用指令');
+        expect(result.text).toContain('菜单按钮');
     });
 });
 
@@ -364,8 +364,8 @@ describe('/ai 配置管理', () => {
         const text = buildAiConfigText({ aiOps: { enabled: true, baseUrl: 'https://api.example/v1', apiKey: 'sk-secret-1234', model: 'm1', headers: { 'X-Api-Key': 'hdr-secret-9876', 'User-Agent': 'MiSub' } } }, {});
         expect(text).toContain('••••1234');
         expect(text).not.toContain('sk-secret');
-        expect(text).toContain('••••9876');
-        expect(text).toContain('MiSub');
+        expect(text).toContain('自定义请求头：2 个');
+        expect(text).not.toContain('hdr-secret');
     });
     it('normalizeAiHeaders 过滤系统头与非法名', () => {
         expect(normalizeAiHeaders({ Authorization: 'x', 'Bad Name': 'y', 'X-Ok': 'z' })).toEqual({ 'X-Ok': 'z' });
@@ -394,7 +394,7 @@ describe('/ai 配置管理', () => {
             fetchImpl: async (url, opts) => { seenHeaders = opts.headers; expect(url).toBe('https://api.example/v1/models'); return { ok: true, json: async () => ({ data: [{ id: 'm1' }, { id: 'm2' }] }) }; },
         });
         const res = await handleAiCommand(ctx, 'models');
-        expect(res.text).toContain('m2');
+        expect(res.reply_markup.inline_keyboard.flat().map((b) => b.text).join(' ')).toContain('m2');
         expect(seenHeaders['X-Custom']).toBe('yes');
         expect(seenHeaders.Authorization).toBe('Bearer k');
     });

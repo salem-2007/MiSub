@@ -318,9 +318,17 @@ function parseEmbeddedIpv4(hextets) {
 /* ------------------------------------------------------------------ */
 
 export const SUBSCRIPTION_FETCH_LIMITS = {
-    timeoutMs: 15_000,
+    // 单次上游请求（到响应头）的超时。配合重试上限 1 次，单机场最坏约 25s，
+    // 避免慢/挂的上游把聚合刷新拖到客户端与 waitUntil 预算之外。
+    timeoutMs: 12_000,
     maxRedirects: 5,
-    maxBytes: 20 * 1024 * 1024,
+    // 单机场响应体上限：8MB 已可容纳上万节点。旧值 20MB 在并发 4 时光原始
+    // buffer 就占 80MB，再加文本解码/base64 副本/解析对象，极易撞 128MB
+    // isolate 内存上限触发 Worker 1102。
+    maxBytes: 8 * 1024 * 1024,
+    // 响应体读取截止时间：safeFetchSubscription 的超时只覆盖到响应头，
+    // 慢速滴流的 body 必须另有 deadline，否则会无限占用并发槽位。
+    bodyTimeoutMs: 20_000,
 };
 
 const METADATA_IPV4 = new Set(['169.254.169.254', '169.254.170.2', '100.100.100.200']);
@@ -398,30 +406,81 @@ export function assertSubscriptionUrl(inputUrl, options = {}) {
  */
 export async function readResponseArrayBufferWithLimit(
     response,
-    maxBytes = SUBSCRIPTION_FETCH_LIMITS.maxBytes
+    maxBytes = SUBSCRIPTION_FETCH_LIMITS.maxBytes,
+    options = {}
 ) {
-    const contentLength = Number(response?.headers?.get?.('content-length'));
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    const bodyTimeoutMs =
+        typeof options === 'number'
+            ? options
+            : (options?.timeoutMs ?? SUBSCRIPTION_FETCH_LIMITS.bodyTimeoutMs);
+    const tooLargeError = () => {
         const error = new Error('Response content too large');
         error.status = 413;
         error.code = 'RESPONSE_TOO_LARGE';
-        throw error;
+        return error;
+    };
+    const contentLength = Number(response?.headers?.get?.('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        try {
+            await response.body?.cancel();
+        } catch (_) {
+            /* 忽略 */
+        }
+        throw tooLargeError();
     }
     if (!response?.body || typeof response.body.getReader !== 'function') {
         const buffer = await response.arrayBuffer();
         if (buffer.byteLength > maxBytes) {
-            const error = new Error('Response content too large');
-            error.status = 413;
-            error.code = 'RESPONSE_TOO_LARGE';
-            throw error;
+            throw tooLargeError();
         }
         return buffer;
     }
     const reader = response.body.getReader();
     const chunks = [];
     let total = 0;
+    const deadline = bodyTimeoutMs > 0 ? Date.now() + bodyTimeoutMs : Infinity;
     for (;;) {
-        const { done, value } = await reader.read();
+        let readResult;
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+            try {
+                await reader.cancel();
+            } catch (_) {
+                /* 忽略 */
+            }
+            const error = new Error('Response body read timeout');
+            error.status = 504;
+            error.code = 'RESPONSE_TIMEOUT';
+            throw error;
+        }
+        if (Number.isFinite(deadline)) {
+            let timer;
+            try {
+                readResult = await Promise.race([
+                    reader.read(),
+                    new Promise((_, reject) => {
+                        timer = setTimeout(() => {
+                            const error = new Error('Response body read timeout');
+                            error.status = 504;
+                            error.code = 'RESPONSE_TIMEOUT';
+                            reject(error);
+                        }, remainingMs);
+                    }),
+                ]);
+            } catch (error) {
+                try {
+                    await reader.cancel();
+                } catch (_) {
+                    /* 忽略 */
+                }
+                throw error;
+            } finally {
+                clearTimeout(timer);
+            }
+        } else {
+            readResult = await reader.read();
+        }
+        const { done, value } = readResult;
         if (done) break;
         total += value.byteLength;
         if (total > maxBytes) {
@@ -430,10 +489,7 @@ export async function readResponseArrayBufferWithLimit(
             } catch (_) {
                 /* 忽略 */
             }
-            const error = new Error('Response content too large');
-            error.status = 413;
-            error.code = 'RESPONSE_TOO_LARGE';
-            throw error;
+            throw tooLargeError();
         }
         chunks.push(value);
     }
@@ -456,7 +512,8 @@ function mergeAbortSignals(signals) {
     const controller = new AbortController();
     for (const signal of active) {
         if (signal.aborted) controller.abort(signal.reason);
-        else signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+        else
+            signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
     }
     return controller.signal;
 }
@@ -506,9 +563,7 @@ export async function safeFetchSubscription(inputUrl, init = {}, options = {}) {
 
         const timeoutController = new AbortController();
         const timeoutId =
-            timeoutMs > 0
-                ? setTimeout(() => timeoutController.abort(), timeoutMs)
-                : null;
+            timeoutMs > 0 ? setTimeout(() => timeoutController.abort(), timeoutMs) : null;
         let response;
         try {
             // 保持旧 createTimeoutFetch 的契约：以 Request 对象调用 fetch，
@@ -553,7 +608,10 @@ export async function safeFetchSubscription(inputUrl, init = {}, options = {}) {
             headers.delete('Cookie');
         }
         currentUrl = validatedNext.toString();
-        if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
+        if (
+            response.status === 303 ||
+            ((response.status === 301 || response.status === 302) && method === 'POST')
+        ) {
             method = 'GET';
             body = undefined;
         }

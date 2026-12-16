@@ -17,6 +17,7 @@ import {
     maybeRefreshDueNodes,
 } from '../../services/node-persistence-service.js';
 import { applyManualNodeName } from '../utils/node-cleaner.js';
+import { mapWithConcurrency } from '../../services/fetch-utils.js';
 
 function ensureArray(data) {
     if (!data) return [];
@@ -236,40 +237,21 @@ export async function handleProfileMode(
     // 单次请求最多为 3 个「还没有快照」的机场做懒初始化，避免首访超时；
     // 剩下的会在下一次访问时继续补齐。
     let lazyBudget = 3;
-    const subscriptionResults = await Promise.all(
-        targetSubscriptions.map(async (sub) => {
-            if (persistenceEnabled) {
-                const budget = Number.isFinite(lazyBudget) ? lazyBudget : 3;
-                let snapshot = await getNodeSnapshotForOutput(env, sub);
-                const needsRefresh = !snapshot || snapshot.fingerprintMatches === false;
-                if (needsRefresh && budget > 0) {
-                    lazyBudget = budget - 1;
-                    snapshot = await ensureSnapshotForOutput(env, sub, { reason: 'preview' });
-                }
-                if (!snapshot) {
-                    return {
-                        subscriptionName: sub.name,
-                        url: sub.url,
-                        success: true,
-                        nodes: [],
-                        error: null,
-                        fromPersistence: true,
-                    };
-                }
-                const parsedNodes = parseNodeList(snapshot.nodes.join('\n'), {
-                    plusAsSpace: Boolean(sub?.plusAsSpace),
-                });
-                return {
-                    subscriptionName: sub.name,
-                    url: sub.url,
-                    success: true,
-                    nodes: parsedNodes,
-                    error: null,
-                    fromPersistence: true,
-                    cacheUpdatedAt: snapshot.lastSuccessAt,
-                };
-            }
-            return fetchSubscriptionNodes(
+    // 同一轮预览内配置完全相同的订阅（同 URL/UA/过滤/代理）只拉一次。
+    const sharedPreviewFetches = new Map();
+    const fetchPreviewShared = (sub) => {
+        const key = JSON.stringify([
+            sub.url,
+            sub.customUserAgent || '',
+            sub.exclude || '',
+            sub.fetchProxy || '',
+            Boolean(sub?.plusAsSpace),
+            sub?.enableNodeCache === true,
+            skipCertVerify,
+        ]);
+        let pending = sharedPreviewFetches.get(key);
+        if (!pending) {
+            pending = fetchSubscriptionNodes(
                 sub.url,
                 sub.name,
                 userAgent,
@@ -284,8 +266,50 @@ export async function handleProfileMode(
                 sub,
                 { allowPrivateSubscriptionUrls: settings?.allowPrivateSubscriptionUrls === true }
             );
-        })
-    );
+            sharedPreviewFetches.set(key, pending);
+        }
+        return pending.then((result) => ({
+            ...result,
+            subscriptionName: sub.name,
+            url: sub.url,
+        }));
+    };
+    // 限并发 4：旧实现 Promise.all 无界并行拉全部机场，每个响应上限
+    // 20MB，机场一多内存/子请求直接爆（预览 503/1102）。
+    const subscriptionResults = await mapWithConcurrency(targetSubscriptions, 4, async (sub) => {
+        if (persistenceEnabled) {
+            const budget = Number.isFinite(lazyBudget) ? lazyBudget : 3;
+            let snapshot = await getNodeSnapshotForOutput(env, sub);
+            const needsRefresh = !snapshot || snapshot.fingerprintMatches === false;
+            if (needsRefresh && budget > 0) {
+                lazyBudget = budget - 1;
+                snapshot = await ensureSnapshotForOutput(env, sub, { reason: 'preview' });
+            }
+            if (!snapshot) {
+                return {
+                    subscriptionName: sub.name,
+                    url: sub.url,
+                    success: true,
+                    nodes: [],
+                    error: null,
+                    fromPersistence: true,
+                };
+            }
+            const parsedNodes = parseNodeList(snapshot.nodes.join('\n'), {
+                plusAsSpace: Boolean(sub?.plusAsSpace),
+            });
+            return {
+                subscriptionName: sub.name,
+                url: sub.url,
+                success: true,
+                nodes: parsedNodes,
+                error: null,
+                fromPersistence: true,
+                cacheUpdatedAt: snapshot.lastSuccessAt,
+            };
+        }
+        return fetchPreviewShared(sub);
+    });
 
     // 3. 处理嵌套的组合订阅 (Sub-Profiles)
     const profileSubProfileIds = profile.subProfiles || [];
@@ -395,17 +419,28 @@ export async function handleProfileMode(
             });
         }
 
+        // 先按 host:port 建索引（保留第一次出现，与旧 find 语义一致）。
+        // 旧实现每个变换后节点都线性扫描全部原节点并逐对 new URL，
+        // N=400 时约 8 万次 URL 解析，预览 CPU 大头。
+        const originalByHostPort = new Map();
+        for (const node of allNodes) {
+            try {
+                const parsed = new URL(node.url);
+                const key = `${parsed.hostname}:${parsed.port}`;
+                if (!originalByHostPort.has(key)) originalByHostPort.set(key, node);
+            } catch {
+                /* 忽略无法解析的节点 */
+            }
+        }
         processedNodes = transformedUrls.map((transformedUrl) => {
             const nodeInfo = parseNodeInfo(transformedUrl);
-            const originalNode = allNodes.find((n) => {
-                try {
-                    const origUrl = new URL(n.url);
-                    const transUrl = new URL(transformedUrl);
-                    return origUrl.hostname === transUrl.hostname && origUrl.port === transUrl.port;
-                } catch {
-                    return false;
-                }
-            });
+            let originalNode;
+            try {
+                const transUrl = new URL(transformedUrl);
+                originalNode = originalByHostPort.get(`${transUrl.hostname}:${transUrl.port}`);
+            } catch {
+                originalNode = undefined;
+            }
             return {
                 ...nodeInfo,
                 subscriptionName:

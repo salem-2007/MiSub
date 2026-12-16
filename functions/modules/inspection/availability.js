@@ -10,6 +10,12 @@
  * 状态机：available / unavailable / checking / not-checked /
  * check-failed / unsupported。连续失败达到阈值（默认 3）才 unavailable，
  * 单次波动只记 check-failed；检测服务故障不累计连续失败。
+ *
+ * 轻量（入口）失败与真实代理失败分开计数：轻量失败（DNS 解析失败、
+ * 私网拦截、TCP/TLS 连不上）只累计 lightweightConsecutiveFailures 并记
+ * check-failed，绝不标 unavailable、绝不触发自动排除——入口检测在
+ * Workers 环境下误报率高（DNS/出口限制），曾把大批可用节点误排除。
+ * 只有真实代理检测失败才累计 consecutiveFailures 并可能 unavailable。
  */
 
 import { extractNodeEndpoint, normalizeNodeIdentity } from './node-identity.js';
@@ -152,10 +158,15 @@ export async function lightweightCheck(node, options = {}) {
         };
     }
 
+    // timeoutMs 是单节点总预算（与批量任务单项超时同口径）：DoH 与
+    // TCP 连接共享，避免旧实现每步各 8s、单节点最长拖 24s 卡住整片。
+    const remainingMs = () => Math.max(500, timeoutMs - (Date.now() - startedAt));
     const resolution = await resolveEntryIps(endpoint.server, {
         settings,
         fetchImpl: options.fetchImpl,
-        timeoutMs,
+        timeoutMs: remainingMs(),
+        mode: 'latency',
+        cache: options.resolveCache,
     });
     if (resolution.publicIps.length === 0) {
         const blocked =
@@ -196,7 +207,7 @@ export async function lightweightCheck(node, options = {}) {
             hostname: targetHost,
             port: endpoint.port,
             secureTransport: wantsTls,
-            timeoutMs,
+            timeoutMs: remainingMs(),
         });
         return {
             ...base,
@@ -240,6 +251,7 @@ export function nextAvailabilityState(previous, result, options = {}) {
     const state = {
         status: prev.status || 'not-checked',
         consecutiveFailures: Number(prev.consecutiveFailures) || 0,
+        lightweightConsecutiveFailures: Number(prev.lightweightConsecutiveFailures) || 0,
         lastCheckedAt: now,
         lastSuccessAt: prev.lastSuccessAt || null,
         lastFailureType: prev.lastFailureType || null,
@@ -253,12 +265,14 @@ export function nextAvailabilityState(previous, result, options = {}) {
         case 'available':
             state.status = 'available';
             state.consecutiveFailures = 0;
+            state.lightweightConsecutiveFailures = 0;
             state.lastSuccessAt = now;
             state.lastFailureType = null;
             state.proxyVerified = true;
             break;
         case 'reachable':
             state.consecutiveFailures = 0;
+            state.lightweightConsecutiveFailures = 0;
             state.lastFailureType = null;
             if (state.status === 'unavailable' || state.status === 'check-failed') {
                 // 入口恢复可达但代理未验证：回到未检测，等待真实检测确认
@@ -267,7 +281,10 @@ export function nextAvailabilityState(previous, result, options = {}) {
             }
             break;
         case 'unsupported':
-            state.status = 'unsupported';
+            // 轻量不支持（UDP 类）不覆盖真实检测已判定的状态
+            if (state.status !== 'available' && state.status !== 'unavailable') {
+                state.status = 'unsupported';
+            }
             state.lastFailureType = 'unsupported-protocol';
             break;
         case 'service-fault':
@@ -281,10 +298,21 @@ export function nextAvailabilityState(previous, result, options = {}) {
                 state.lastFailureType = 'checker-service-fault';
                 break;
             }
-            state.consecutiveFailures += 1;
             state.lastFailureType = FAILURE_TYPES.includes(result?.failureType)
                 ? result.failureType
                 : 'unknown';
+            if (result?.scope === 'lightweight') {
+                // 轻量/入口失败（含 DNS 失败、私网拦截）：单独计数，
+                // 不累计真实失败、不标 unavailable、不触发自动排除，
+                // 也不覆盖真实检测已判定的 available/unavailable。
+                // hideUnavailable 只隐藏 unavailable，故轻量失败不会让节点消失。
+                state.lightweightConsecutiveFailures += 1;
+                if (state.status !== 'available' && state.status !== 'unavailable') {
+                    state.status = 'check-failed';
+                }
+                break;
+            }
+            state.consecutiveFailures += 1;
             state.status = state.consecutiveFailures >= threshold ? 'unavailable' : 'check-failed';
             break;
         }

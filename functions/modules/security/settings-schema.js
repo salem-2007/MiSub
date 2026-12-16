@@ -100,6 +100,19 @@ export function migrateSettings(input) {
     };
     // 节点检测设置（增量字段）：深合并默认值 + 校验，旧数据无此字段时补齐
     settings.nodeInspection = normalizeNodeInspectionSettings(settings.nodeInspection);
+    // 公开页附加功能开关（增量字段）：Star 弹窗 / 访问计数 / 龙娘看板娘，
+    // 旧数据缺失时默认全开，只有显式 false 才关闭。
+    const publicPageExtras =
+        settings.publicPageExtras &&
+        typeof settings.publicPageExtras === 'object' &&
+        !Array.isArray(settings.publicPageExtras)
+            ? settings.publicPageExtras
+            : {};
+    settings.publicPageExtras = {
+        starPromptEnabled: publicPageExtras.starPromptEnabled !== false,
+        visitCounterEnabled: publicPageExtras.visitCounterEnabled !== false,
+        mascotEnabled: publicPageExtras.mascotEnabled !== false,
+    };
     return { settings, migrated, fromVersion };
 }
 

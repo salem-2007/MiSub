@@ -129,7 +129,7 @@ export const DEFAULT_NODE_INSPECTION_SETTINGS = Object.freeze({
     regionMatch: Object.freeze({ enabled: true }),
     blacklist: Object.freeze({
         autoExcludeEnabled: false,
-        autoExcludeFailureThreshold: 3,
+        autoExcludeFailureThreshold: 5,
         defaultRefreshPolicy: 'keep-excluded',
         hideUnavailable: false,
         cleanupPolicy: 'manual-confirm',
@@ -194,7 +194,12 @@ export function normalizeNodeInspectionSettings(raw) {
     return {
         enabled: boolOr(source.enabled, d.enabled),
         realExitEnabled: boolOr(source.realExitEnabled, d.realExitEnabled),
-        defaultIntervalMinutes: clampInt(source.defaultIntervalMinutes, d.defaultIntervalMinutes, 5, 10080),
+        defaultIntervalMinutes: clampInt(
+            source.defaultIntervalMinutes,
+            d.defaultIntervalMinutes,
+            5,
+            10080
+        ),
         concurrency: clampInt(source.concurrency, d.concurrency, 1, 20),
         failureThreshold: clampInt(source.failureThreshold, d.failureThreshold, 1, 10),
         timeoutMs: clampInt(source.timeoutMs, d.timeoutMs, 1000, 30000),
@@ -211,8 +216,12 @@ export function normalizeNodeInspectionSettings(raw) {
             fallbackUrl: stringOr(doh.fallbackUrl, d.doh.fallbackUrl) || d.doh.fallbackUrl,
         },
         ipIntel: {
-            primary: IP_INTEL_PROVIDERS.includes(ipIntel.primary) ? ipIntel.primary : d.ipIntel.primary,
-            fallback: IP_INTEL_PROVIDERS.includes(ipIntel.fallback) ? ipIntel.fallback : d.ipIntel.fallback,
+            primary: IP_INTEL_PROVIDERS.includes(ipIntel.primary)
+                ? ipIntel.primary
+                : d.ipIntel.primary,
+            fallback: IP_INTEL_PROVIDERS.includes(ipIntel.fallback)
+                ? ipIntel.fallback
+                : d.ipIntel.fallback,
             // 新填入的密钥保留在表单里待保存；服务端下发的脱敏值为空串。
             ipapiIsApiKey: stringOr(ipIntel.ipapiIsApiKey),
             ipinfoToken: stringOr(ipIntel.ipinfoToken),
@@ -235,11 +244,14 @@ export function normalizeNodeInspectionSettings(raw) {
         ipType: { enabled: boolOr(source.ipType?.enabled, d.ipType.enabled) },
         regionMatch: { enabled: boolOr(source.regionMatch?.enabled, d.regionMatch.enabled) },
         blacklist: {
-            autoExcludeEnabled: boolOr(blacklist.autoExcludeEnabled, d.blacklist.autoExcludeEnabled),
+            autoExcludeEnabled: boolOr(
+                blacklist.autoExcludeEnabled,
+                d.blacklist.autoExcludeEnabled
+            ),
             autoExcludeFailureThreshold: clampInt(
                 blacklist.autoExcludeFailureThreshold,
                 d.blacklist.autoExcludeFailureThreshold,
-                1,
+                3,
                 10
             ),
             defaultRefreshPolicy: REFRESH_POLICIES.includes(blacklist.defaultRefreshPolicy)
@@ -320,8 +332,7 @@ export function intelFromEntryResult(result) {
     if (!result || typeof result !== 'object') return null;
     const status = String(result.status || 'unknown');
     const intel = result.intel && typeof result.intel === 'object' ? result.intel : null;
-    const entryIp =
-        (Array.isArray(result.publicIps) && result.publicIps[0]) || intel?.ip || null;
+    const entryIp = (Array.isArray(result.publicIps) && result.publicIps[0]) || intel?.ip || null;
     const patch = {
         intelStatus: status,
         checkedAt: result.checkedAt || new Date().toISOString(),
@@ -352,7 +363,8 @@ export function intelFromEntryResult(result) {
     // 地区匹配：出口判定优先（真实出口），无出口时用入口判定，
     // 并保留后端提示（入口不匹配 ≠ 出口不匹配）。
     const region = result.region || {};
-    const match = region.exitMatch !== 'unknown' && region.exitMatch ? region.exitMatch : region.entryMatch;
+    const match =
+        region.exitMatch !== 'unknown' && region.exitMatch ? region.exitMatch : region.entryMatch;
     if (match === 'match') patch.regionMatch = true;
     else if (match === 'mismatch') patch.regionMatch = false;
     if (region.note) patch.regionNote = region.note;
@@ -367,11 +379,13 @@ export function intelFromEntryResult(result) {
 export function intelFromAvailabilityResult(item) {
     if (!item || typeof item !== 'object') return null;
     const result = item.result && typeof item.result === 'object' ? item.result : item;
-    const availability = item.availability && typeof item.availability === 'object' ? item.availability : null;
+    const availability =
+        item.availability && typeof item.availability === 'object' ? item.availability : null;
     const patch = { checkedAt: result.checkedAt || new Date().toISOString() };
     if (availability?.status) patch.availability = availability.status;
     if (typeof result.latencyMs === 'number') patch.latencyMs = result.latencyMs;
-    else if (typeof availability?.lastLatencyMs === 'number') patch.latencyMs = availability.lastLatencyMs;
+    else if (typeof availability?.lastLatencyMs === 'number')
+        patch.latencyMs = availability.lastLatencyMs;
 
     switch (result.outcome) {
         case 'available':
@@ -461,7 +475,16 @@ export function staleBlacklistRecords(records, nodes) {
 /** 批量任务进度归一化：{total, completed, percent, running, cancellable}。 */
 export function taskProgress(task) {
     if (!task || typeof task !== 'object') {
-        return { total: 0, completed: 0, succeeded: 0, failed: 0, percent: 0, running: false, cancellable: false, status: 'unknown' };
+        return {
+            total: 0,
+            completed: 0,
+            succeeded: 0,
+            failed: 0,
+            percent: 0,
+            running: false,
+            cancellable: false,
+            status: 'unknown',
+        };
     }
     const total = Math.max(0, Number(task.total) || 0);
     const completed = Math.min(total, Math.max(0, Number(task.completed) || 0));
@@ -472,9 +495,40 @@ export function taskProgress(task) {
         completed,
         succeeded: Math.max(0, Number(task.succeeded) || 0),
         failed: Math.max(0, Number(task.failed) || 0),
-        percent: total > 0 ? Math.round((completed / total) * 100) : status === 'completed' ? 100 : 0,
+        percent:
+            total > 0 ? Math.round((completed / total) * 100) : status === 'completed' ? 100 : 0,
         running,
         cancellable: running && task.cancelRequested !== true,
         status,
     };
+}
+
+/* ------------------------------------------------------------------ */
+/* 批量检测分片（与后端 subrequest-budget.js 同数值，勿单独改）        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 单请求分片大小：Workers 免费版 50 子请求/请求，整批一次调用
+ * （旧实现大批量走服务端 waitUntil）约 10 节点就耗尽预算卡死。
+ * 客户端必须按此分片顺序调用，每片独立请求、独立预算，逐片回填。
+ */
+export const CHECK_CHUNK_SIZES = Object.freeze({
+    latency: 8,
+    lightweight: 8,
+    'entry-ip': 3,
+    'real-proxy': 12,
+    streaming: 12,
+});
+
+export function checkChunkSize(type) {
+    return CHECK_CHUNK_SIZES[type] || CHECK_CHUNK_SIZES['entry-ip'];
+}
+
+/** 把节点数组按检测类型切成顺序分片（纯函数）。 */
+export function chunkCheckNodes(nodes, type) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const size = checkChunkSize(type);
+    const chunks = [];
+    for (let i = 0; i < list.length; i += size) chunks.push(list.slice(i, i + size));
+    return chunks;
 }

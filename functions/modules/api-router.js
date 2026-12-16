@@ -78,6 +78,8 @@ import {
     handleGuestbookManageAction,
 } from './handlers/guestbook-handler.js';
 import { handleGithubReleaseRequest } from './handlers/github-proxy-handler.js'; // [NEW] Import handler
+import { handlePublicVisit } from './handlers/public-visit-handler.js';
+import { checkMemoryRateLimit } from './security/rate-limit.js';
 import { handleParseSubscription } from './parse-subscription-handler.js';
 import {
     safeFetchPublicUrl,
@@ -94,6 +96,17 @@ import { handleExternalApiRequest } from './external-api-router.js';
 // 常量定义
 const OLD_KV_KEY = 'misub_data_v1';
 const KV_KEY_PROFILES = 'misub_profiles_v1'; // Ensure this is defined if used
+
+// 公开读接口内存限速（不写 KV）：挡爬虫/刷新把全量读+聚合打成 1102。
+// 限额给足正常公开页使用（NAT 后多用户共享 IP 也不易误伤）。
+function publicRateLimited(request, prefix, limit) {
+    const result = checkMemoryRateLimit(request, { prefix, limit, windowMs: 60 * 1000 });
+    if (result.allowed) return null;
+    return createJsonResponse({ error: 'Too many requests' }, 429, {
+        'Retry-After': String(result.retryAfterSeconds),
+    });
+}
+
 function isAuthDiagnosticsEnabled(env) {
     return String(env?.ENABLE_AUTH_DIAGNOSTICS || '').toLowerCase() === 'true';
 }
@@ -272,11 +285,14 @@ export async function handleApiRequest(request, env, context = null) {
     }
 
     if (path === '/public_config' || path === '/config') {
-        return await handlePublicConfig(request, env);
+        return publicRateLimited(request, 'public-config', 120) || handlePublicConfig(request, env);
     }
 
     if (path === '/public/profiles') {
-        return await handlePublicProfilesRequest(request, env);
+        return (
+            publicRateLimited(request, 'public-profiles', 120) ||
+            handlePublicProfilesRequest(request, env)
+        );
     }
 
     if (path === '/public/preview') {
@@ -286,12 +302,17 @@ export async function handleApiRequest(request, env, context = null) {
     // 留言板公开接口
     if (path === '/public/guestbook') {
         if (request.method === 'GET') {
-            return await handleGuestbookGet(env);
+            return publicRateLimited(request, 'public-guestbook', 60) || handleGuestbookGet(env);
         }
         if (request.method === 'POST') {
             return await handleGuestbookPost(request, env);
         }
         return createErrorResponse('Method Not Allowed', 405);
+    }
+
+    // 公开页访问计数（地区 + UV/PV，IP 只存加盐哈希，见 public-visit-handler）
+    if (path === '/public/visit') {
+        return publicRateLimited(request, 'public-visit', 60) || handlePublicVisit(request, env);
     }
 
     // Telegram Push Bot Webhook (公开接口，内部验证)

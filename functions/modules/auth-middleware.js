@@ -212,6 +212,9 @@ export async function getLoginPasswordDiagnostic(request, env) {
  * 认证中间件 - 检查用户是否已登录
  */
 export async function authMiddleware(request, env) {
+    // 无会话 cookie 直接判未登录：旧实现先读存储取 cookie secret
+    // 再发现没 cookie，公开/订阅流量每请求白付一次 KV/D1 读。
+    if (!extractSessionToken(request).token) return false;
     const logMeta = buildRequestMeta(request, env);
     try {
         const diagnostic = await getAuthSessionDiagnostic(request, env);

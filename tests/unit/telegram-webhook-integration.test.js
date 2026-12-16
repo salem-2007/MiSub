@@ -233,6 +233,42 @@ describe('telegram webhook integration (simulated updates)', () => {
         expect(doc.form.get('document').name).toMatch(/\.json$/);
     });
 
+    it('/info shows masked host:port, never credential fragments', async () => {
+        // 12 个订阅源 + HK-Node 在混排第 13 位
+        const text = await send('/info 13');
+        expect(text).toContain('服务器');
+        expect(text).toContain('no***.example:443');
+        expect(text).not.toContain('uuid-secret');
+        expect(text).not.toContain('node.example:443');
+    });
+
+    it('/export sends a dated file plus summary card, no base64 dump in chat', async () => {
+        const text = await send('/export');
+        const doc = telegramCalls().find((c) => c.method === 'sendDocument');
+        expect(doc).toBeTruthy();
+        expect(doc.form.get('document').name).toMatch(
+            /^misub-export-\d{8}-\d{6}-base64\.txt$/
+        );
+        expect(doc.form.get('caption')).toContain('Base64');
+        expect(text).toContain('导出节点');
+        expect(text).toContain('格式：Base64');
+        expect(text).toContain('节点：13 个');
+        // 聊天文本里不能出现节点链接/Base64 内容
+        expect(text).not.toContain('uuid-secret');
+        expect(text).not.toContain('airport1.example');
+        const fileText = await doc.form.get('document').text();
+        expect(fileText.length).toBeGreaterThan(20);
+        expect(atob(fileText)).toContain('vless://');
+    });
+
+    it('/subs 1 opens detail, /subs page 2 paginates', async () => {
+        const detail = await send('/subs 1');
+        expect(detail).toContain('订阅源详情');
+        const page2 = await send('/subs page 2');
+        expect(page2).toContain('机场7');
+        expect(page2).not.toContain('订阅源详情');
+    });
+
     it('natural language without AI: status card, delete confirms', async () => {
         expect(await send('看看状态')).toContain('订阅源');
         const confirmText = await send('删除节点 HK-Node');

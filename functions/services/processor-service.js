@@ -27,6 +27,11 @@ import {
     dnsPresetOverride,
 } from '../modules/subscription/clash-enhance.js';
 import {
+    buildRenderCacheKey,
+    getCachedRender,
+    setCachedRender,
+} from '../modules/subscription/output-cache.js';
+import {
     getRemoteProviderDefinitions,
     REMOTE_SOURCES,
 } from '../modules/subscription/builtin-rules-provider.js';
@@ -236,34 +241,48 @@ export class ProcessorService {
             userInfoHeader,
         } = options || {};
 
-        // Check for Base64 (simplest case)
-        if (targetFormat === 'base64') {
-            return {
-                content: base64EncodeUtf8(combinedNodeList),
-                contentType: 'text/plain; charset=utf-8',
-                headers: userInfoHeader ? { 'Subscription-Userinfo': userInfoHeader } : {},
-            };
-        }
-
-        // Handle built-in generation with optional templates
-        const builtinProxyContent = transformBuiltinSubscription(combinedNodeList, targetFormat, {
-            ...builtinOptions,
+        // 渲染缓存：相同节点列表 + 相同选项的输出是确定性的。
+        // userInfoHeader 不进缓存（流量头每次现算），只缓存正文与模板头。
+        const cacheKey = buildRenderCacheKey({
+            targetFormat,
+            combinedNodeList,
+            subName,
+            config,
+            builtinOptions,
+            templateSource,
             managedConfigUrl,
         });
-
-        if (!builtinProxyContent) {
-            // Fallback to raw Base64 if generator fails
+        const cached = getCachedRender(cacheKey);
+        if (cached) {
             return {
-                content: base64EncodeUtf8(combinedNodeList),
-                contentType: 'text/plain; charset=utf-8',
-                headers: userInfoHeader ? { 'Subscription-Userinfo': userInfoHeader } : {},
+                content: cached.content,
+                contentType: cached.contentType,
+                headers: {
+                    ...cached.headers,
+                    ...(userInfoHeader ? { 'Subscription-Userinfo': userInfoHeader } : {}),
+                },
             };
         }
 
-        let finalContent = builtinProxyContent;
-        let contentType = 'text/plain; charset=utf-8';
-        const headers = userInfoHeader ? { 'Subscription-Userinfo': userInfoHeader } : {};
+        const finish = (content, contentType, templateHeaders = {}) => {
+            setCachedRender(cacheKey, { content, contentType, headers: templateHeaders });
+            return {
+                content,
+                contentType,
+                headers: {
+                    ...templateHeaders,
+                    ...(userInfoHeader ? { 'Subscription-Userinfo': userInfoHeader } : {}),
+                },
+            };
+        };
 
+        // Check for Base64 (simplest case)
+        if (targetFormat === 'base64') {
+            return finish(base64EncodeUtf8(combinedNodeList), 'text/plain; charset=utf-8');
+        }
+
+        // 先解析模板：ini / Clash YAML 模板会完全替代内置生成结果，
+        // 旧实现先跑一遍内置生成（500 节点全量解析）再丢弃，等于双倍 CPU。
         const shouldApplyTemplate = !builtinOptions.hiddifyCompatible;
         const builtinTemplateEntry =
             shouldApplyTemplate && templateSource.kind === 'builtin'
@@ -276,85 +295,99 @@ export class ProcessorService {
         const remoteTemplateUrl =
             shouldApplyTemplate && templateSource.kind === 'remote' ? templateSource.value : '';
 
+        let templateText = null;
+        let isIniTemplate = false;
         if (builtinTemplateEntry || customTemplateEntry || remoteTemplateUrl) {
-            const templateText =
+            templateText =
                 builtinTemplateEntry?.content ||
                 customTemplateEntry?.content ||
                 (await fetchTransformTemplate(storageAdapter, remoteTemplateUrl));
-            const isIniTemplate = isIniTemplateSource(
+            isIniTemplate = isIniTemplateSource(
                 templateSource,
                 builtinTemplateEntry || customTemplateEntry
             );
+        }
 
-            if (templateText && isIniTemplate) {
-                const renderParams = {
-                    nodeList: combinedNodeList,
-                    fileName: subName,
-                    targetFormat,
-                    ruleLevel: builtinOptions.ruleLevel,
-                    interval: config.UpdateInterval || 86400,
-                    managedConfigUrl,
-                    skipCertVerify: builtinOptions.skipCertVerify,
-                    enableUdp: builtinOptions.enableUdp,
-                    isMeta: builtinOptions.isMeta,
-                    customDnsOverride: builtinOptions.customDnsOverride || '',
-                    clashEnhance: builtinOptions.clashEnhance || null,
-                    dnsMode: builtinOptions.dnsMode || 'clean',
-                    isChinaClient: builtinOptions.isChinaClient,
-                };
-
-                switch (targetFormat) {
-                    case 'clash':
-                        finalContent = renderClashFromIniTemplate(templateText, renderParams);
-                        contentType = 'application/x-yaml; charset=utf-8';
-                        break;
-                    case 'singbox':
-                    case 'sing-box':
-                        finalContent = renderSingboxFromIniTemplate(templateText, renderParams);
-                        contentType = 'application/json; charset=utf-8';
-                        break;
-                    case 'surge':
-                    case 'surge&ver=4':
-                        finalContent = renderSurgeFromIniTemplate(templateText, renderParams);
-                        break;
-                    case 'loon':
-                        finalContent = renderLoonFromIniTemplate(templateText, renderParams);
-                        break;
-                    case 'quanx':
-                        finalContent = renderQuanxFromIniTemplate(templateText, renderParams);
-                        break;
-                    case 'egern':
-                        finalContent = renderEgernFromIniTemplate(templateText, renderParams);
-                        contentType = 'application/x-yaml; charset=utf-8';
-                        break;
-                }
-            } else if (
-                templateText &&
-                targetFormat === 'clash' &&
-                isClashYamlProfileTemplate(templateText)
-            ) {
-                finalContent = renderClashYamlProfileTemplate(
-                    templateText,
-                    combinedNodeList,
-                    builtinOptions
-                );
-                contentType = 'application/x-yaml; charset=utf-8';
-                headers['X-MiSub-Template-Mode'] = 'clash-yaml-profile';
+        if (templateText && isIniTemplate) {
+            const renderParams = {
+                nodeList: combinedNodeList,
+                fileName: subName,
+                targetFormat,
+                ruleLevel: builtinOptions.ruleLevel,
+                interval: config.UpdateInterval || 86400,
+                managedConfigUrl,
+                skipCertVerify: builtinOptions.skipCertVerify,
+                enableUdp: builtinOptions.enableUdp,
+                isMeta: builtinOptions.isMeta,
+                customDnsOverride: builtinOptions.customDnsOverride || '',
+                clashEnhance: builtinOptions.clashEnhance || null,
+                dnsMode: builtinOptions.dnsMode || 'clean',
+                isChinaClient: builtinOptions.isChinaClient,
+            };
+            let contentType = 'text/plain; charset=utf-8';
+            let finalContent;
+            switch (targetFormat) {
+                case 'clash':
+                    finalContent = renderClashFromIniTemplate(templateText, renderParams);
+                    contentType = 'application/x-yaml; charset=utf-8';
+                    break;
+                case 'singbox':
+                case 'sing-box':
+                    finalContent = renderSingboxFromIniTemplate(templateText, renderParams);
+                    contentType = 'application/json; charset=utf-8';
+                    break;
+                case 'surge':
+                case 'surge&ver=4':
+                    finalContent = renderSurgeFromIniTemplate(templateText, renderParams);
+                    break;
+                case 'loon':
+                    finalContent = renderLoonFromIniTemplate(templateText, renderParams);
+                    break;
+                case 'quanx':
+                    finalContent = renderQuanxFromIniTemplate(templateText, renderParams);
+                    break;
+                case 'egern':
+                    finalContent = renderEgernFromIniTemplate(templateText, renderParams);
+                    contentType = 'application/x-yaml; charset=utf-8';
+                    break;
+                default:
+                    finalContent = undefined;
             }
+            if (finalContent !== undefined) {
+                return finish(finalContent, contentType);
+            }
+            // 未知格式落回内置生成（与旧行为一致）
+        } else if (
+            templateText &&
+            targetFormat === 'clash' &&
+            isClashYamlProfileTemplate(templateText)
+        ) {
+            const finalContent = renderClashYamlProfileTemplate(
+                templateText,
+                combinedNodeList,
+                builtinOptions
+            );
+            return finish(finalContent, 'application/x-yaml; charset=utf-8', {
+                'X-MiSub-Template-Mode': 'clash-yaml-profile',
+            });
         }
 
-        // Set proper content type for built-in formats if not set by template
-        if (contentType === 'text/plain; charset=utf-8') {
-            if (targetFormat === 'clash' || targetFormat === 'egern')
-                contentType = 'application/x-yaml; charset=utf-8';
-            else if (targetFormat === 'singbox' || targetFormat === 'sing-box')
-                contentType = 'application/json; charset=utf-8';
+        const builtinProxyContent = transformBuiltinSubscription(combinedNodeList, targetFormat, {
+            ...builtinOptions,
+            managedConfigUrl,
+        });
+
+        if (!builtinProxyContent) {
+            // Fallback to raw Base64 if generator fails
+            return finish(base64EncodeUtf8(combinedNodeList), 'text/plain; charset=utf-8');
         }
 
-        return {
-            content: finalContent,
-            contentType,
-            headers,
-        };
+        let contentType = 'text/plain; charset=utf-8';
+        if (targetFormat === 'clash' || targetFormat === 'egern')
+            contentType = 'application/x-yaml; charset=utf-8';
+        else if (targetFormat === 'singbox' || targetFormat === 'sing-box')
+            contentType = 'application/json; charset=utf-8';
+
+        return finish(builtinProxyContent, contentType);
     }
 }

@@ -13,8 +13,34 @@ const CACHE_CONFIG = {
     FRESH_TTL: 3 * 60 * 1000, // 新鲜期：3 分钟（命中时不触发后台刷新）
     STALE_TTL: 60 * 60 * 1000, // 可用期：1 小时（超过后同步获取）
     MAX_AGE: 12 * 60 * 60 * 1000, // 最大缓存时间：12 小时
-    BACKGROUND_REFRESH_TIMEOUT: 25000, // 后台刷新超时：25 秒
+    BACKGROUND_REFRESH_TIMEOUT: 25000, // 后台刷新超时：25 秒（保留配置兼容，见 triggerBackgroundRefresh）
 };
+
+// 同一 isolate 内同一 cacheKey 的聚合刷新合并：并发的冷启动/强制刷新/stale
+// 后台刷新只真正拉一遍全部上游，其余请求共享同一 Promise。旧实现每个请求
+// 各拉一遍全部机场，客户端/Loon/监控并发命中时子请求与 CPU 成倍放大。
+// 注意：合并只在单 isolate 内有效，跨 isolate 仍可能各刷一次，但已能挡住
+// 最常见的同机并发雪崩。
+const inFlightRefreshes = new Map();
+
+export function runCoalescedRefresh(cacheKey, refreshFn) {
+    if (!cacheKey) return refreshFn();
+    const existing = inFlightRefreshes.get(cacheKey);
+    if (existing) return existing;
+    const promise = Promise.resolve()
+        .then(refreshFn)
+        .finally(() => {
+            if (inFlightRefreshes.get(cacheKey) === promise) {
+                inFlightRefreshes.delete(cacheKey);
+            }
+        });
+    inFlightRefreshes.set(cacheKey, promise);
+    return promise;
+}
+
+export function hasInFlightRefresh(cacheKey) {
+    return Boolean(cacheKey) && inFlightRefreshes.has(cacheKey);
+}
 
 // A truncated upstream response can still contain a few valid nodes. Protect
 // a previously healthy large cache from being replaced by that partial result.
@@ -110,7 +136,14 @@ export async function getCache(storageAdapter, cacheKey) {
  * @param {string[]} sources - 来源订阅名称列表
  * @returns {Promise<boolean>}
  */
-export async function setCache(storageAdapter, cacheKey, nodes, sources = [], flags = null) {
+export async function setCache(
+    storageAdapter,
+    cacheKey,
+    nodes,
+    sources = [],
+    flags = null,
+    options = {}
+) {
     try {
         const nodeCount = nodes.split('\n').filter((line) => line.trim()).length;
         if (isLikelyPartialAggregateNodeList(nodes)) {
@@ -119,7 +152,22 @@ export async function setCache(storageAdapter, cacheKey, nodes, sources = [], fl
             );
             return false;
         }
-        const existing = await storageAdapter.get(cacheKey);
+        // 调用方已读过缓存时可传入 existing，省一次 KV get。
+        const existing =
+            options && Object.prototype.hasOwnProperty.call(options, 'existing')
+                ? options.existing
+                : await storageAdapter.get(cacheKey);
+        // 内容与开关都没变且缓存仍新鲜：跳过 KV put（并发刷新/重复刷新时
+        // 避免无意义写入；KV 免费额度写次数很紧）。缓存已 stale 时仍要写，
+        // 否则 timestamp 不更新、每次请求都会再触发后台刷新。
+        if (
+            existing &&
+            existing.nodes === nodes &&
+            JSON.stringify(existing.flags || null) === JSON.stringify(flags || null) &&
+            Date.now() - Number(existing.timestamp || 0) < CACHE_CONFIG.FRESH_TTL
+        ) {
+            return true;
+        }
         const existingNodeCount =
             existing?.nodeCount ||
             String(existing?.nodes || '')
@@ -175,26 +223,22 @@ export async function setCache(storageAdapter, cacheKey, nodes, sources = [], fl
  * @param {Object} context - Cloudflare 上下文
  * @param {Function} refreshFn - 刷新函数
  */
-export function triggerBackgroundRefresh(context, refreshFn) {
+export function triggerBackgroundRefresh(context, refreshFn, cacheKey = null) {
     if (context && typeof context.waitUntil === 'function') {
-        // 使用 waitUntil 在响应后继续执行
-        const refreshPromise = Promise.race([
-            refreshFn(),
-            new Promise((_, reject) =>
-                setTimeout(
-                    () => reject(new Error('Background refresh timeout')),
-                    CACHE_CONFIG.BACKGROUND_REFRESH_TIMEOUT
-                )
-            ),
-        ]).catch((error) => {
+        // 旧实现用 Promise.race 假装 25s 超时：race 输了底层刷新并不会停，
+        // 还在继续拉全部上游并写 KV，而防抖只有 10s，于是慢刷新期间每个
+        // stale 命中都会再叠一轮全量刷新。现在按 cacheKey 合并 in-flight，
+        // 同一 key 同时最多一轮；真正的耗时上限由单机场超时/重试上限保证。
+        const refreshPromise = runCoalescedRefresh(cacheKey, refreshFn).catch((error) => {
             console.warn('[Cache] Background refresh failed:', error.message);
         });
 
         context.waitUntil(refreshPromise);
-    } else {
-        // 降级：不等待刷新完成
-        console.warn('[Cache] waitUntil not available, skipping background refresh');
+        return refreshPromise;
     }
+    // 降级：不等待刷新完成
+    console.warn('[Cache] waitUntil not available, skipping background refresh');
+    return null;
 }
 
 /**
@@ -280,22 +324,29 @@ export async function clearAllNodeCaches(storageAdapter, options = {}) {
                 break;
             }
 
-            // 删除缓存
+            // 删除缓存：限并发 8。旧实现逐个串行 await，key 多时保存接口
+            // 要等几十次 KV 往返；无界并行又会瞬间打满子请求额度。
+            const keysToDelete = [];
             for (const keyInfo of keys) {
                 const key = typeof keyInfo === 'string' ? keyInfo : keyInfo.name || keyInfo;
                 if (preserveKeys.has(key)) {
                     skipped++;
-                    continue;
+                } else {
+                    keysToDelete.push(key);
                 }
-                try {
-                    if (storageAdapter.kv && typeof storageAdapter.kv.delete === 'function') {
-                        await storageAdapter.kv.delete(key);
-                    } else {
-                        await storageAdapter.delete(key);
-                    }
-                    cleared++;
-                } catch {
-                    failed++;
+            }
+            for (let i = 0; i < keysToDelete.length; i += 8) {
+                const batch = keysToDelete.slice(i, i + 8);
+                const outcomes = await Promise.allSettled(
+                    batch.map((key) =>
+                        storageAdapter.kv && typeof storageAdapter.kv.delete === 'function'
+                            ? storageAdapter.kv.delete(key)
+                            : storageAdapter.delete(key)
+                    )
+                );
+                for (const outcome of outcomes) {
+                    if (outcome.status === 'fulfilled') cleared++;
+                    else failed++;
                 }
             }
 

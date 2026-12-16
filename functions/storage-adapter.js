@@ -249,27 +249,41 @@ class KVStorageAdapter {
     constructor(kvNamespace) {
         this.kv = kvNamespace;
         this.type = STORAGE_TYPES.KV;
+        // 请求级读 memo：适配器按请求创建，同一请求内多次读同一大键
+        // （settings/subscriptions/profiles/node_cache）只读+解析一次。
+        // 任意写操作清空 memo，避免读到自己刚写前的旧值。
+        this._readMemo = new Map();
+    }
+
+    _invalidateReadMemo() {
+        this._readMemo.clear();
     }
 
     async get(key) {
-        try {
-            const raw = await this.kv.get(key);
-            if (raw === null || raw === undefined) return null;
+        if (this._readMemo.has(key)) return this._readMemo.get(key);
+        const promise = (async () => {
             try {
-                return JSON.parse(raw);
-            } catch {
-                return raw;
+                const raw = await this.kv.get(key);
+                if (raw === null || raw === undefined) return null;
+                try {
+                    return JSON.parse(raw);
+                } catch {
+                    return raw;
+                }
+            } catch (error) {
+                console.error(`[KV] Failed to get key ${key}:`, error);
+                return null;
             }
-        } catch (error) {
-            console.error(`[KV] Failed to get key ${key}:`, error);
-            return null;
-        }
+        })();
+        this._readMemo.set(key, promise);
+        return promise;
     }
 
     async put(key, value) {
         try {
             const data = typeof value === 'string' ? value : JSON.stringify(value);
             await this.kv.put(key, data);
+            this._invalidateReadMemo();
             return true;
         } catch (error) {
             console.error(`[KV] Failed to put key ${key}:`, error);
@@ -280,6 +294,7 @@ class KVStorageAdapter {
     async delete(key) {
         try {
             await this.kv.delete(key);
+            this._invalidateReadMemo();
             return true;
         } catch (error) {
             console.error(`[KV] Failed to delete key ${key}:`, error);
@@ -390,9 +405,23 @@ class D1StorageAdapter {
     constructor(d1Database) {
         this.db = d1Database;
         this.type = STORAGE_TYPES.D1;
+        // 同 KV：请求级读 memo，写操作清空（getAll* 另有集合缓存+克隆）
+        this._readMemo = new Map();
+    }
+
+    _invalidateReadMemo() {
+        this._readMemo.clear();
     }
 
     async get(key, type = 'json') {
+        const memoKey = `${type}:${key}`;
+        if (this._readMemo.has(memoKey)) return this._readMemo.get(memoKey);
+        const promise = this._getUncached(key, type);
+        this._readMemo.set(memoKey, promise);
+        return promise;
+    }
+
+    async _getUncached(key, type = 'json') {
         try {
             // 根据 key 确定查询的表和字段
             const { table, queryField, queryValue } = this._parseKey(key);
@@ -449,6 +478,7 @@ class D1StorageAdapter {
             if (table === 'subscriptions' || table === 'profiles') {
                 invalidateD1CollectionCache(this.db, table);
             }
+            this._invalidateReadMemo();
             return true;
         } catch (error) {
             console.error(`[D1] Failed to put key ${key}:`, error);
@@ -468,6 +498,7 @@ class D1StorageAdapter {
             if (table === 'subscriptions' || table === 'profiles') {
                 invalidateD1CollectionCache(this.db, table);
             }
+            this._invalidateReadMemo();
             return true;
         } catch (error) {
             console.error(`[D1] Failed to delete key ${key}:`, error);
@@ -659,6 +690,7 @@ class D1StorageAdapter {
             .bind(id, JSON.stringify(updated))
             .run();
         invalidateD1CollectionCache(this.db, 'subscriptions');
+        this._invalidateReadMemo();
         return updated;
     }
 
@@ -673,6 +705,7 @@ class D1StorageAdapter {
             .bind(item.id, JSON.stringify(item))
             .run();
         invalidateD1CollectionCache(this.db, 'subscriptions');
+        this._invalidateReadMemo();
         return item;
     }
 
@@ -682,6 +715,7 @@ class D1StorageAdapter {
             .bind(id)
             .run();
         invalidateD1CollectionCache(this.db, 'subscriptions');
+        this._invalidateReadMemo();
         return Boolean(result?.success);
     }
 
@@ -696,12 +730,14 @@ class D1StorageAdapter {
             .bind(item.id, JSON.stringify(item))
             .run();
         invalidateD1CollectionCache(this.db, 'profiles');
+        this._invalidateReadMemo();
         return item;
     }
 
     async deleteProfileById(id) {
         const result = await this.db.prepare('DELETE FROM profiles WHERE id = ?').bind(id).run();
         invalidateD1CollectionCache(this.db, 'profiles');
+        this._invalidateReadMemo();
         return Boolean(result?.success);
     }
 
@@ -794,6 +830,7 @@ class D1StorageAdapter {
             }
             if (
                 String(key).startsWith('misub_guestbook_v1') ||
+                String(key).startsWith('misub_public_visit_v1') ||
                 String(key).startsWith('tg_ops_pending:') ||
                 String(key).startsWith('tg_ops_audit')
             ) {
@@ -1093,6 +1130,8 @@ function resolveKV(env) {
 let _globalSettingsCache = {
     data: null,
     timestamp: 0,
+    owner: null, // 绑定的存储实例（D1/KV），换绑后不串数据
+    inflight: null, // 并发去重：缓存过期瞬间多请求只读一次存储
 };
 const SETTINGS_CACHE_TTL_MS = 10 * 1000; // 10秒缓存过时
 
@@ -1102,12 +1141,30 @@ export class SettingsCache {
      */
     static async get(env) {
         const now = Date.now();
+        const owner = env?.MISUB_DB || resolveKV(env) || null;
         if (
             _globalSettingsCache.data &&
+            _globalSettingsCache.owner === owner &&
             now - _globalSettingsCache.timestamp < SETTINGS_CACHE_TTL_MS
         ) {
             return _globalSettingsCache.data;
         }
+        if (_globalSettingsCache.inflight && _globalSettingsCache.owner === owner) {
+            return _globalSettingsCache.inflight;
+        }
+        const promise = SettingsCache._load(env, owner, now);
+        _globalSettingsCache.owner = owner;
+        _globalSettingsCache.inflight = promise;
+        try {
+            return await promise;
+        } finally {
+            if (_globalSettingsCache.inflight === promise) {
+                _globalSettingsCache.inflight = null;
+            }
+        }
+    }
+
+    static async _load(env, owner, now) {
 
         try {
             let settings = null;
@@ -1139,6 +1196,7 @@ export class SettingsCache {
                 const { settings: migratedSettings, migrated } = migrateSettings(settings);
                 _globalSettingsCache.data = migratedSettings;
                 _globalSettingsCache.timestamp = now;
+                _globalSettingsCache.owner = owner;
                 if (migrated && source) {
                     const writeBack =
                         source === 'd1'
@@ -1167,7 +1225,7 @@ export class SettingsCache {
      * 在更新设置后主动清除缓存
      */
     static clear() {
-        _globalSettingsCache = { data: null, timestamp: 0 };
+        _globalSettingsCache = { data: null, timestamp: 0, owner: null, inflight: null };
     }
 }
 

@@ -1,6 +1,7 @@
 <script setup>
     import Input from '../../ui/Input.vue';
     import AnnouncementSettings from './AnnouncementSettings.vue';
+    import PublicExtrasSettings from './PublicExtrasSettings.vue';
     import GuestbookManagement from './GuestbookManagement.vue';
     import { useI18n } from '../../../i18n/index.js';
 
@@ -72,6 +73,9 @@
                 </div>
             </div>
         </div>
+
+        <!-- Public page extras: Star prompt / visit counter / mascot -->
+        <PublicExtrasSettings :settings="settings" />
 
         <!-- Announcement Settings -->
         <AnnouncementSettings :settings="settings" />

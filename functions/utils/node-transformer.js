@@ -46,6 +46,28 @@ const REGION_ZH_TO_CODE = buildZhToCodeMap();
 const warnedRegexRules = new Set();
 const VIRTUAL_INFO_NODE_UUID = '00000000-0000-0000-0000-000000000000';
 
+/**
+ * 编译后正则缓存：算子链对每个节点调用 matchesRegexRules/applyRegexRename，
+ * 旧实现每节点每规则 new RegExp（500 节点 × 多规则 = 数千次编译）。
+ * 缓存有界；带 g/y 的正则有 lastIndex 状态，使用前必须复位（见调用处）。
+ */
+const REGEX_CACHE_MAX = 256;
+const regexCache = new Map();
+
+export function compileRegexCached(pattern, flags) {
+    const key = `${flags}\u0000${pattern}`;
+    let re = regexCache.get(key);
+    if (!re) {
+        re = new RegExp(pattern, flags); // 非法正则抛错，调用方已 try/catch
+        if (regexCache.size >= REGEX_CACHE_MAX) {
+            regexCache.delete(regexCache.keys().next().value);
+        }
+        regexCache.set(key, re);
+    }
+    re.lastIndex = 0;
+    return re;
+}
+
 function warnInvalidRegex(rule, error) {
     const key = `${rule.pattern || ''}|${rule.flags || ''}`;
     if (warnedRegexRules.has(key)) return;
@@ -269,7 +291,7 @@ export function matchesRegexRules(name, rules) {
         if (!pattern) continue;
 
         try {
-            const re = new RegExp(pattern, flags);
+            const re = compileRegexCached(pattern, flags);
             if (re.test(value)) return true;
         } catch (error) {
             warnInvalidRegex(typeof rule === 'string' ? { pattern: rule } : rule, error);
@@ -386,10 +408,12 @@ export function applyRegexRename(name, rules, record = null) {
         if (!pattern) continue;
 
         try {
-            const re = new RegExp(pattern, flags);
+            const re = compileRegexCached(pattern, flags);
 
             // 提取捕获组：只对第一次匹配到的内容进行组提取
-            const matchMatch = String(result).match(new RegExp(pattern, flags.replace(/g/g, '')));
+            const matchMatch = String(result).match(
+                compileRegexCached(pattern, flags.replace(/g/g, ''))
+            );
             if (matchMatch) {
                 // 索引组
                 matchMatch.forEach((val, i) => {
@@ -429,7 +453,7 @@ function safeContains(value, keyword) {
 
 function safeMatch(value, pattern, flags = 'i') {
     try {
-        return new RegExp(pattern, flags).test(String(value || ''));
+        return compileRegexCached(pattern, flags).test(String(value || ''));
     } catch {
         return false;
     }

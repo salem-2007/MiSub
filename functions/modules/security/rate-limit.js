@@ -182,3 +182,50 @@ export async function checkAndRecordRateLimit(
     }
     return { allowed: true, retryAfterSeconds: 0 };
 }
+
+/**
+ * 纯内存固定窗口限速（isolate 级）。
+ *
+ * 与 checkAndRecordRateLimit 的区别：不读/写 KV/D1。公开 GET 接口
+ * （profiles/config/guestbook/visit）与公开预览每次请求都写一次限速
+ * 记录，本身就是 KV 写配额与延迟热点（免费版 KV 写 1000 次/天）。
+ * 内存版跨 isolate 不共享、重启清零，只能挡单 isolate 内的突发流量，
+ * 因此只用于「防刷爆 CPU」的公开读接口；留言提交等防垃圾场景
+ * 继续用持久版 checkAndRecordRateLimit。
+ */
+const memoryRateBuckets = new Map();
+const MEMORY_RATE_MAX_BUCKETS = 4096;
+
+export function checkMemoryRateLimit(
+    request,
+    { prefix = 'public', limit = 60, windowMs = 60 * 1000 } = {},
+    now = Date.now()
+) {
+    const key = `${prefix}:${getClientIp(request)}`;
+    let bucket = memoryRateBuckets.get(key);
+    if (!bucket || now - bucket.windowStart >= windowMs) {
+        bucket = { count: 0, windowStart: now };
+        if (memoryRateBuckets.size >= MEMORY_RATE_MAX_BUCKETS && !memoryRateBuckets.has(key)) {
+            // 顺手清掉已过期桶；仍满则淘汰最旧，避免 Map 无限膨胀
+            for (const [k, v] of memoryRateBuckets) {
+                if (now - v.windowStart >= windowMs) memoryRateBuckets.delete(k);
+            }
+            if (memoryRateBuckets.size >= MEMORY_RATE_MAX_BUCKETS) {
+                memoryRateBuckets.delete(memoryRateBuckets.keys().next().value);
+            }
+        }
+        memoryRateBuckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > limit) {
+        return {
+            allowed: false,
+            retryAfterSeconds: Math.max(1, Math.ceil((bucket.windowStart + windowMs - now) / 1000)),
+        };
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
+}
+
+export function clearMemoryRateLimits() {
+    memoryRateBuckets.clear();
+}

@@ -10,6 +10,7 @@
     import { useToastStore } from '../stores/toast.js';
     import { hasStoredLocale, useI18n } from '../i18n/index.js';
     import { copyTextToClipboard } from '../utils/clipboard.js';
+    import { shouldShowMascot, shouldShowStarPrompt } from '../utils/public-extras.js';
     import { parseCustomPageSource } from '../utils/custom-page-source.js';
     import { formatBytes } from '../lib/utils.js';
     import {
@@ -35,6 +36,12 @@
     );
     const CustomPublicRenderer = defineAsyncComponent(
         () => import('../components/public/CustomPublicRenderer.vue')
+    );
+    const StarPromptModal = defineAsyncComponent(
+        () => import('../components/public/StarPromptModal.vue')
+    );
+    const DragonMascot = defineAsyncComponent(
+        () => import('../components/public/DragonMascot.vue')
     );
 
     const { t, locale, setLocale } = useI18n();
@@ -82,6 +89,11 @@
     const copyFeedback = ref(null); // { id, status: 'success' | 'error' }
     const copyStepState = ref('idle'); // idle | copied | error
     let copyFeedbackTimer = null;
+    // 公开页附加功能：Star 弹窗 / 访问计数 / 龙娘看板娘（后台开关 + 本机偏好）
+    const showStarPrompt = ref(false);
+    const visit = ref(null);
+    const mascotVisible = ref(false);
+    let visitRecorded = false;
 
     const CLIENTS = [
         { id: 'default', labelKey: 'shell.public.adaptive' },
@@ -97,6 +109,8 @@
     ];
 
     const announcement = computed(() => config.value.announcement);
+    // 旧后端/旧配置无 extras 时默认全开（与后端 migrateSettings 口径一致）
+    const extras = computed(() => config.value.extras || {});
     const guestbookConfig = computed(() => config.value.guestbook || {});
     // 未配置时默认开启；只有管理员显式关闭（enabled === false）才隐藏评论区
     const guestbookEnabled = computed(() => guestbookConfig.value.enabled !== false);
@@ -308,6 +322,10 @@
             ok ? t('shell.public.publicCopySuccessNext') : t('shell.public.publicCopyErrorDetail'),
             ok ? 'success' : 'error'
         );
+        // 复制成功后邀请去 GitHub 点 Star（后台开关开时每次复制都弹）
+        if (ok && shouldShowStarPrompt(extras.value)) {
+            showStarPrompt.value = true;
+        }
     }
     function copyButtonState(profile) {
         return copyFeedback.value?.id === profile.id ? copyFeedback.value.status : null;
@@ -404,7 +422,21 @@
             error.value = t('shell.public.loadFailed');
         } finally {
             loading.value = false;
+            initPublicExtras();
         }
+    }
+    // 配置回来后才决定看板娘显隐（避免后台已关还闪现），并记一次访问计数。
+    // 计数失败/关闭不影响公开页：看板娘只显示欢迎语。
+    function initPublicExtras() {
+        mascotVisible.value = shouldShowMascot(extras.value);
+        if (visitRecorded || extras.value.visitCounterEnabled === false) return;
+        visitRecorded = true;
+        Promise.resolve()
+            .then(() => api.post('/api/public/visit', {}))
+            .then((data) => {
+                if (data?.success && data.data?.enabled) visit.value = data.data;
+            })
+            .catch(() => {});
     }
     async function fetchGuestbook() {
         if (!guestbookEnabled.value) return;
@@ -997,6 +1029,8 @@
         </template>
 
         <GuestbookModal :show="showGuestbook" :config="guestbookConfig" @close="showGuestbook = false; fetchGuestbook()" />
+        <StarPromptModal v-model:show="showStarPrompt" />
+        <DragonMascot v-if="mascotVisible" :visit="visit" @close="mascotVisible = false" />
     </div>
 </template>
 

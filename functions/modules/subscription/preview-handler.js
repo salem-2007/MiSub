@@ -9,7 +9,8 @@ import { KV_KEY_PROFILES, KV_KEY_SETTINGS, DEFAULT_SETTINGS } from '../config.js
 import { handleProfileMode } from './profile-handler.js';
 import { handleSingleSubscriptionMode, handleDirectUrlMode } from './single-subscription.js';
 import { resolvePublicProfile } from './profile-resolver.js';
-import { checkAndRecordRateLimit } from '../security/rate-limit.js';
+import { checkMemoryRateLimit } from '../security/rate-limit.js';
+import { getCachedPublicBody, setCachedPublicBody, hashString, cacheOwnerKey } from './output-cache.js';
 import { fingerprintNodes } from '../inspection/node-identity.js';
 import { loadInspectionContext, syncRefreshForSource } from '../inspection/inspection-service.js';
 
@@ -17,11 +18,11 @@ import { loadInspectionContext, syncRefreshForSource } from '../inspection/inspe
  * 管理端刷新同步：订阅节点预览是管理员主动刷新动作，在此计算指纹、
  * 查黑名单并生成刷新摘要。订阅输出链路保持只读，不在此列。
  */
-async function syncRefreshFromPreview(result, env) {
+async function syncRefreshFromPreview(result, env, sharedCtx = null) {
     const summaries = [];
     try {
         if (!result || !Array.isArray(result.subscriptions)) return summaries;
-        const ctx = await loadInspectionContext(env);
+        const ctx = sharedCtx || (await loadInspectionContext(env));
         const allSubs =
             typeof ctx.storage.getAllSubscriptions === 'function'
                 ? await ctx.storage.getAllSubscriptions()
@@ -52,14 +53,28 @@ async function syncRefreshFromPreview(result, env) {
  *   不暴露指纹与检测数据。
  * 任何异常都 fail-open 返回原结果，预览不被检测模块拖垮。
  */
-async function alignPreviewWithBlacklist(result, env, { filterOnly = false } = {}) {
+async function alignPreviewWithBlacklist(
+    result,
+    env,
+    { filterOnly = false, sharedCtx = null } = {}
+) {
     try {
         if (!result || !Array.isArray(result.nodes) || result.nodes.length === 0) return result;
-        const ctx = await loadInspectionContext(env);
+        const ctx = sharedCtx || (await loadInspectionContext(env));
         const hideUnavailable = ctx.nodeInspection.blacklist.hideUnavailable;
+        // 同一 URL 只算一次指纹：扁平节点列表与各订阅子列表高度重叠，
+        // 旧实现两边各算一遍 HMAC，节点越多浪费越明显。
+        const identityByUrl = new Map();
         const alignList = async (nodes) => {
             const urls = nodes.map((node) => node?.url || '');
-            const identities = await fingerprintNodes(urls, ctx.secret);
+            const missingUrls = [...new Set(urls.filter((url) => !identityByUrl.has(url)))];
+            if (missingUrls.length > 0) {
+                const missingIdentities = await fingerprintNodes(missingUrls, ctx.secret);
+                missingUrls.forEach((url, index) =>
+                    identityByUrl.set(url, missingIdentities[index])
+                );
+            }
+            const identities = urls.map((url) => identityByUrl.get(url));
             const aligned = [];
             nodes.forEach((node, index) => {
                 const fingerprint = identities[index]?.fingerprint;
@@ -130,7 +145,9 @@ export async function handlePublicPreviewRequest(request, env, context = null) {
     }
 
     try {
-        const rateLimit = await checkAndRecordRateLimit(request, env, {
+        // 内存限速：旧实现每次预览都读+写一次 KV 限速记录，
+        // 与预览本身的实时拉取叠加，是公开接口的存储/CPU 热点。
+        const rateLimit = checkMemoryRateLimit(request, {
             prefix: 'public-preview',
             limit: 20,
             windowMs: 60 * 1000,
@@ -170,6 +187,30 @@ export async function handlePublicPreviewRequest(request, env, context = null) {
             return createJsonResponse({ error: 'Profile not found or not public' }, 404);
         }
 
+        // 预览结果缓存 60 秒：旧实现每次都实时拉全部上游并逐节点算指纹对齐黑名单，
+        // 公开页点开预览即可打爆 CPU。键含订阅组更新时间与成员指纹，
+        // 改配置后立即失效；黑名单变更最多晚 60 秒反映到预览（订阅输出不受影响）。
+        const previewCacheKey = `public-preview:${cacheOwnerKey(env)}:${profile.id}:${hashString(
+            JSON.stringify([
+                profile.updatedAt || '',
+                profile.subscriptions || [],
+                profile.manualNodes || [],
+                profile.operators || [],
+                profile.include || '',
+                profile.exclude || '',
+            ])
+        )}`;
+        const cachedPreview = getCachedPublicBody(previewCacheKey);
+        if (cachedPreview) {
+            return new Response(cachedPreview, {
+                headers: {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Cache-Control': 'private, max-age=60',
+                    'X-MiSub-Cache': 'HIT',
+                },
+            });
+        }
+
         // 调用 handleProfileMode 获取节点（公开页默认显示处理后的结果）
         const shouldSkipCertificateVerify = Boolean(
             profile?.builtinSkipCertVerify ||
@@ -192,10 +233,18 @@ export async function handlePublicPreviewRequest(request, env, context = null) {
         );
 
         const aligned = await alignPreviewWithBlacklist(result, env, { filterOnly: true });
-        return createJsonResponse({
+        const body = JSON.stringify({
             ...aligned,
             // 预览数据来源：persistence=读 D1 快照；live=本次实时拉取
             nodeSource: result?.nodeSource || 'live',
+        });
+        setCachedPublicBody(previewCacheKey, body, 60 * 1000);
+        return new Response(body, {
+            headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'private, max-age=60',
+                'X-MiSub-Cache': 'MISS',
+            },
         });
     } catch (e) {
         console.error('[API Error /public/preview]', e?.message || e);
@@ -282,8 +331,11 @@ export async function handleSubscriptionNodesRequest(request, env, context = nul
                 );
         }
 
-        const refreshSummaries = await syncRefreshFromPreview(result, env);
-        const aligned = await alignPreviewWithBlacklist(result, env);
+        // 检测上下文（设置+黑名单+检测状态+密钥，多次 KV 读）只加载一次，
+        // 刷新同步与黑名单对齐共用。加载失败时各自 fail-open。
+        const sharedCtx = await loadInspectionContext(env).catch(() => null);
+        const refreshSummaries = await syncRefreshFromPreview(result, env, sharedCtx);
+        const aligned = await alignPreviewWithBlacklist(result, env, { sharedCtx });
         return createJsonResponse({
             ...aligned,
             refreshSummaries,

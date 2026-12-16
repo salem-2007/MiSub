@@ -43,6 +43,8 @@ export function computeRefreshSummary(input = {}) {
 
     const summary = {
         sourceId: input.sourceId ? String(input.sourceId) : null,
+        // 存订阅名：订阅被删后刷新历史仍能显示名字，不露内部 ID
+        sourceName: String(input.sourceName || ''),
         policy,
         fetchOk,
         guard: null,

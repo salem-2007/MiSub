@@ -59,11 +59,60 @@ import {
 } from './security/settings-schema.js';
 import { resolveGithubOAuthConfig } from './security/github-oauth.js';
 import {
+    getCachedPublicBody,
+    setCachedPublicBody,
+    clearPublicBodyCache,
+    clearRenderCache,
+    cacheOwnerKey,
+} from './subscription/output-cache.js';
+import {
     mergeNodeInspectionSettings,
     redactNodeInspectionSettings,
 } from './inspection/inspection-settings.js';
 
 const PROFILE_DOWNLOAD_COUNT_PREFIX = 'misub_profile_download_count_';
+
+/**
+ * 公开接口响应体缓存（isolate 内存，30 秒）。
+ * /public/profiles 每次都要全量读 settings+profiles+subscriptions 并聚合，
+ * /public/config 每次读 settings；公开页刷新/爬虫会把这笔开销放大成 1102。
+ * 保存设置/订阅时主动清缓存（见 handleSettingsSave/handleMisubsSave），
+ * 跨 isolate 最多陈旧 30 秒。Cache-Control 同步给浏览器/CDN 30 秒。
+ */
+const PUBLIC_BODY_CACHE_TTL_MS = 30 * 1000;
+
+function publicCachedJsonResponse(cacheKey, buildData, extraHeaders = {}) {
+    if (cacheKey) {
+        const hit = getCachedPublicBody(cacheKey);
+        if (hit) {
+            return new Response(hit, {
+                headers: {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Cache-Control': 'public, max-age=30',
+                    'X-MiSub-Cache': 'HIT',
+                    ...extraHeaders,
+                },
+            });
+        }
+    }
+    const body = JSON.stringify(buildData());
+    if (cacheKey) setCachedPublicBody(cacheKey, body, PUBLIC_BODY_CACHE_TTL_MS);
+    return new Response(body, {
+        headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'public, max-age=30',
+            'X-MiSub-Cache': 'MISS',
+            ...extraHeaders,
+        },
+    });
+}
+
+/** 设置/订阅变更后清公开缓存与渲染缓存（本 isolate 立即生效）。 */
+export function clearPublicCaches() {
+    clearPublicBodyCache();
+    clearRenderCache();
+}
+
 
 function normalizeLoginPath(customLoginPath) {
     if (typeof customLoginPath !== 'string') return '/login';
@@ -686,6 +735,8 @@ export async function handleMisubsSave(request, env) {
             console.warn('[API] Failed to clear node caches:', cacheError.message);
         }
 
+        clearPublicCaches();
+
         const responseMisubs = await attachSubscriptionNodeCacheMeta(storageAdapter, finalMisubs);
 
         // 步骤7: 返回保存后的数据，确保前端能更新状态
@@ -1055,6 +1106,7 @@ export async function handleSettingsSave(request, env, context = null) {
             console.warn('[API] Failed to sync settings to KV:', syncError?.message || syncError);
         }
         SettingsCache.clear();
+        clearPublicCaches();
 
         // 启用节点持久化（首次或关闭后重开）= 立刻做一次全量拉取，等价一次 Cron。
         // 用户无感：后台通过内部接口自触发链推进，页面关掉也能继续。
@@ -1158,6 +1210,7 @@ export async function handleSettingsReset(env) {
 
         // 清除内存缓存
         SettingsCache.clear();
+        clearPublicCaches();
 
         return createJsonResponse({
             success: true,
@@ -1183,6 +1236,26 @@ export async function handleSettingsReset(env) {
 export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
     const request = maybeEnv ? requestOrEnv : null;
     const env = maybeEnv || requestOrEnv;
+    // 缓存键含 origin（响应里拼了绝对订阅链接）；无 request 的旧调用不缓存
+    let publicCacheKey = null;
+    try {
+        if (request?.url)
+            publicCacheKey = `public-profiles:${cacheOwnerKey(env)}:${new URL(request.url).origin}`;
+    } catch (_) {
+        publicCacheKey = null;
+    }
+    if (publicCacheKey) {
+        const hit = getCachedPublicBody(publicCacheKey);
+        if (hit) {
+            return new Response(hit, {
+                headers: {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Cache-Control': 'public, max-age=30',
+                    'X-MiSub-Cache': 'HIT',
+                },
+            });
+        }
+    }
     try {
         const storageAdapter = await getStorageAdapter(env);
         const cachedSettings = await SettingsCache.get(env);
@@ -1200,6 +1273,13 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
         const settings = { ...defaultSettings, ...migrateSettings(rawSettings).settings };
         const publicPageEnabled = settings.enablePublicPage !== false;
         const defaultLocale = settings.defaultLocale || 'zh-CN';
+        // 公开页附加功能开关（Star 弹窗/访问计数/看板娘）：只下发布尔，
+        // 旧设置缺失时 migrateSettings 已补默认值（全开）。
+        const extras = {
+            starPromptEnabled: settings.publicPageExtras?.starPromptEnabled !== false,
+            visitCounterEnabled: settings.publicPageExtras?.visitCounterEnabled !== false,
+            mascotEnabled: settings.publicPageExtras?.mascotEnabled !== false,
+        };
 
         const hero = {
             title1: settings.heroTitle1 || '你的订阅链接',
@@ -1210,7 +1290,7 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
         };
 
         if (!publicPageEnabled) {
-            return createJsonResponse({
+            return publicCachedJsonResponse(publicCacheKey, () => ({
                 success: true,
                 data: [],
                 config: {
@@ -1219,9 +1299,14 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
                     hero,
                     guestbook: { enabled: false },
                     customPage: { enabled: false },
+                    extras: {
+                        starPromptEnabled: false,
+                        visitCounterEnabled: false,
+                        mascotEnabled: false,
+                    },
                     defaultLocale,
                 },
-            });
+            }));
         }
 
         const profileToken = settings.profileToken || 'profiles';
@@ -1355,7 +1440,7 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
             iframeUrl: settings.customPage?.iframeUrl || '',
         };
 
-        return createJsonResponse({
+        return publicCachedJsonResponse(publicCacheKey, () => ({
             success: true,
             data: publicProfiles,
             config: {
@@ -1364,9 +1449,10 @@ export async function handlePublicProfilesRequest(requestOrEnv, maybeEnv) {
                 hero,
                 guestbook,
                 customPage,
+                extras,
                 defaultLocale,
             },
-        });
+        }));
     } catch (e) {
         console.error('[API Error /public/profiles]', e?.message || e);
         return createErrorResponse('获取公开订阅组失败', 500);
@@ -1398,9 +1484,11 @@ export async function handlePublicConfig(request, env) {
             // Keep the safe default when the browser sends an invalid/missing path.
         }
 
-        return createJsonResponse({
-            enablePublicPage: mergedSettings.enablePublicPage,
-            isLoginPath,
+        return publicCachedJsonResponse(
+            `public-config:${cacheOwnerKey(env)}:${isLoginPath ? 'login' : 'public'}`,
+            () => ({
+                enablePublicPage: mergedSettings.enablePublicPage,
+                isLoginPath,
             customPage: {
                 enabled: mergedSettings.customPage?.enabled || false,
                 useDefaultLayout: mergedSettings.customPage?.useDefaultLayout !== false,
@@ -1408,10 +1496,12 @@ export async function handlePublicConfig(request, env) {
                     mergedSettings.customPage?.allowExternalStylesheets === true,
                 allowScripts: mergedSettings.customPage?.allowScripts === true,
                 hideBranding: mergedSettings.customPage?.hideBranding === true,
-                hideHeader: mergedSettings.customPage?.hideHeader === true,
-                hideFooter: mergedSettings.customPage?.hideFooter === true,
-            },
-        });
+                    hideHeader: mergedSettings.customPage?.hideHeader === true,
+                    hideFooter: mergedSettings.customPage?.hideFooter === true,
+                },
+            }),
+            { Vary: 'Referer, X-MiSub-Path' }
+        );
     } catch (e) {
         console.error('[API Error /public/config]', e);
         return createErrorResponse('获取公开配置失败', 500);

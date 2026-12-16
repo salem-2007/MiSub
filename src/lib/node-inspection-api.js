@@ -10,7 +10,11 @@ async function call(request) {
     try {
         const result = await request();
         if (result && result.success === false) {
-            return { success: false, error: result.error || t('settings.operationFailed'), data: result.data };
+            return {
+                success: false,
+                error: result.error || t('settings.operationFailed'),
+                data: result.data,
+            };
         }
         return { success: true, data: result?.data, raw: result };
     } catch (error) {
@@ -56,8 +60,10 @@ export function cleanupStaleBlacklist(fingerprints) {
 
 /**
  * 触发检测。type: entry-ip | lightweight | real-proxy | streaming | latency。
- * 小批量同步返回 {type, results}；大批量（>20 或 async）返回 {taskId,...}，
- * 需轮询 fetchInspectionTask 看进度、cancelInspectionTask 取消。
+ * 调用方必须按 CHECK_CHUNK_SIZES 分片顺序调用：单片同步返回
+ * {type, results}；超片或 async 返回 {taskId, hasMore,...}，
+ * 需用 continueInspectionTask 逐片续跑（每请求独立子请求预算，
+ * 整批一次调用会耗尽 Workers 免费版 50 子请求卡死）。
  */
 export function runNodeCheck({ type, nodes, fingerprints, async: useAsync, force } = {}) {
     const body = { type };
@@ -74,6 +80,12 @@ export function fetchInspectionTasks() {
 
 export function fetchInspectionTask(taskId) {
     return call(() => api.get(`/api/node-inspection/tasks/${encodeURIComponent(taskId)}`));
+}
+
+export function continueInspectionTask(taskId) {
+    return call(() =>
+        api.post(`/api/node-inspection/tasks/${encodeURIComponent(taskId)}/continue`)
+    );
 }
 
 export function cancelInspectionTask(taskId) {

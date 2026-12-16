@@ -104,17 +104,28 @@ export async function fetchSubscriptionNodes(
             requestUrl = buildFetchProxyUrl(fetchProxy, url, effectiveUserAgent);
         }
 
-        // 使用统一的 Fetch 工具，复用重试逻辑
+        // 使用统一的 Fetch 工具，复用重试逻辑。显式传超时/重试/大小上限，
+        // 预览链路不再吃默认的长超时多重试。
         const response = await fetchWithRetry(
             requestUrl,
             {
                 headers: { 'User-Agent': effectiveUserAgent },
                 ...(skipCertVerify ? { cf: { insecureSkipVerify: true } } : {}),
             },
-            { allowPrivateSubscriptionUrls: options.allowPrivateSubscriptionUrls === true }
+            {
+                allowPrivateSubscriptionUrls: options.allowPrivateSubscriptionUrls === true,
+                timeoutMs: 12000,
+                maxRetries: 1,
+                maxBytes: 8 * 1024 * 1024,
+            }
         );
 
         if (!response.ok) {
+            try {
+                await response.body?.cancel();
+            } catch (_) {
+                /* 忽略 */
+            }
             const upstreamError = `HTTP ${response.status}: ${response.statusText}`;
             const cachedResult = await fallbackToNodeCache(upstreamError, false);
             if (cachedResult) return cachedResult;
@@ -132,7 +143,8 @@ export async function fetchSubscriptionNodes(
 
         let parsedNodes = parseNodeList(text, { plusAsSpace });
 
-        if (parsedNodes.length === 0) {
+        // 大响应 0 节点基本是错误页，跳过全量 base64 回退重解析（烧 CPU/内存）。
+        if (parsedNodes.length === 0 && buffer.byteLength <= 2 * 1024 * 1024) {
             const fallbackBase64 = encodeArrayBufferToBase64(buffer);
             const fallbackNodes = parseNodeList(fallbackBase64, { plusAsSpace });
             if (fallbackNodes.length > 0) {

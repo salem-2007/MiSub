@@ -6,10 +6,17 @@
 import { safeFetchSubscription, redactUrl } from '../modules/security-utils.js';
 
 const DEFAULT_RETRY_OPTIONS = {
-    MAX_RETRIES: 2, // 最多重试 2 次
-    BASE_DELAY: 1000, // 重试基础延迟 1 秒
+    // 只重试 1 次：上游 503/429 时重试 2 次会把单机场请求放大 3 倍，
+    // 多机场聚合时子请求数与耗时一起爆炸（Worker 1102/503 的主因之一）。
+    // 失败有保护性缓存/聚合缓存兜底，不需要靠多次重试硬扛。
+    MAX_RETRIES: 1,
+    BASE_DELAY: 500, // 重试基础延迟 0.5 秒
     RETRYABLE_STATUS: [500, 502, 503, 504, 429], // 可重试的 HTTP 状态码
 };
+
+// 重试等待上限：尊重 Retry-After 但绝不长时间占着并发槽位等。
+const MAX_RETRY_DELAY_MS = 5000;
+const NON_RETRYABLE_CODES = new Set(['SSRF_BLOCKED', 'RESPONSE_TOO_LARGE', 'RESPONSE_TIMEOUT']);
 
 /**
  * 带重试的 fetch 函数
@@ -53,21 +60,33 @@ export async function fetchWithRetry(url, init = {}, options = {}) {
                 return response;
             }
 
-            // 构造错误以便进入 catch 块进行延迟处理
-            throw new Error(`HTTP ${response.status}`);
+            // 重试前必须释放响应体，否则连接被占住、body 还在后台下载。
+            const retryAfterSeconds = parseInt(response.headers.get('Retry-After'), 10);
+            try {
+                await response.body?.cancel();
+            } catch (_) {
+                /* 忽略 */
+            }
+            const retryError = new Error(`HTTP ${response.status}`);
+            if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+                retryError.retryAfterMs = Math.min(retryAfterSeconds * 1000, MAX_RETRY_DELAY_MS);
+            }
+            throw retryError;
         } catch (error) {
             lastError = error;
-            if (error?.code === 'SSRF_BLOCKED' || error?.code === 'RESPONSE_TOO_LARGE') {
+            if (NON_RETRYABLE_CODES.has(error?.code)) {
                 throw error;
             }
             if (attempt === maxRetries) {
                 break;
             }
 
-            // 指数退避策略: 1s, 2s, 4s...
-            const delay = baseDelay * Math.pow(2, attempt);
+            const delay = Math.min(
+                error?.retryAfterMs ?? baseDelay * Math.pow(2, attempt),
+                MAX_RETRY_DELAY_MS
+            );
             console.warn(
-                `[Fetch Retry] Attempt ${attempt + 1}/${maxRetries} failed for ${url}: ${error.message}. Retrying in ${delay / 1000}s...`
+                `[Fetch Retry] Attempt ${attempt + 1}/${maxRetries} failed for ${redactUrl(url)}: ${error.message}. Retrying in ${delay / 1000}s...`
             );
             await new Promise((resolve) => setTimeout(resolve, delay));
         }
@@ -82,16 +101,16 @@ export async function fetchWithRetry(url, init = {}, options = {}) {
  * @returns {Function} - 包装函数 (task => Promise)
  */
 export function createConcurrencyLimiter(limit) {
+    const safeLimit = Math.max(1, Math.floor(limit) || 1);
     const queue = [];
     let active = 0;
 
     const runNext = () => {
-        if (active < limit && queue.length > 0) {
+        while (active < safeLimit && queue.length > 0) {
             active++;
             const { task, resolve, reject } = queue.shift();
-
-            // 执行任务
-            Promise.resolve(task())
+            Promise.resolve()
+                .then(task)
                 .then(resolve)
                 .catch(reject)
                 .finally(() => {
@@ -107,6 +126,26 @@ export function createConcurrencyLimiter(limit) {
             runNext();
         });
     };
+}
+
+/**
+ * 限并发 map：替代 Promise.all(items.map(...)) 的无界并行拉取。
+ * 结果顺序与输入一致；单个任务抛错会 reject 整个调用（与 Promise.all 一致），
+ * 需要逐项容错时由调用方在 fn 内自行 catch。
+ */
+export async function mapWithConcurrency(items, limit, fn) {
+    const list = Array.isArray(items) ? items : [];
+    const results = new Array(list.length);
+    if (list.length === 0) return results;
+    const limiter = createConcurrencyLimiter(limit);
+    await Promise.all(
+        list.map((item, index) =>
+            limiter(async () => {
+                results[index] = await fn(item, index);
+            })
+        )
+    );
+    return results;
 }
 
 /**

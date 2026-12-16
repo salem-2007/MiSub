@@ -21,9 +21,11 @@ import {
     assessIpType,
     assessRisk,
     fetchIpIntel,
+    ipIntelConfigured,
     matchRegion,
     resolveEntryIps,
 } from './ip-intel.js';
+import { checkChunkSize, effectiveConcurrency } from './subrequest-budget.js';
 import { lightweightCheck, nextAvailabilityState, realProxyCheck } from './availability.js';
 import { ipIntelCacheKey, isCacheFresh, runBatchTask, upsertTask } from './batch-tasks.js';
 import {
@@ -61,15 +63,31 @@ export async function loadInspectionContext(env, storage = null) {
         loadBlacklistState(adapter),
         loadInspectionState(adapter),
     ]);
-    return { env, storage: adapter, settings, nodeInspection, secret, blacklist, inspection };
+    return {
+        env,
+        storage: adapter,
+        settings,
+        nodeInspection,
+        secret,
+        blacklist,
+        inspection,
+        // 请求内去重缓存（单请求生命周期）：同域名 DoH、同 IP 情报
+        // 只花一次子请求，是分片预算成立的前提（subrequest-budget.js）。
+        dnsCache: new Map(),
+        intelCache: new Map(),
+    };
 }
 
 /**
  * 收集已知节点清单（运行时含 url，勿直接回 API）。
  * 同指纹节点去重，保留首个来源并记录全部来源。
  */
-export async function collectNodeInventory(env, ctx) {
+export async function collectNodeInventory(env, ctx, options = {}) {
     const storage = ctx.storage;
+    // 任务续跑时只收集任务涉及的来源，避免每片都给全部机场节点
+    // 算指纹（CPU 超限 1102 的来源之一）。
+    const onlySourceIds =
+        options.sourceIds instanceof Set && options.sourceIds.size > 0 ? options.sourceIds : null;
     const subscriptions =
         typeof storage.getAllSubscriptions === 'function'
             ? await storage.getAllSubscriptions()
@@ -78,6 +96,7 @@ export async function collectNodeInventory(env, ctx) {
 
     for (const sub of Array.isArray(subscriptions) ? subscriptions : []) {
         if (!sub?.id) continue;
+        if (onlySourceIds && !onlySourceIds.has(sub.id)) continue;
         if (isManualNodeEntry(sub)) {
             rawEntries.push({
                 url: sub.url.trim(),
@@ -197,6 +216,18 @@ export function annotateInventory(inventory, ctx) {
 }
 
 async function cachedIpIntel(ctx, ip, options = {}) {
+    // 请求内去重：同批节点入口 IP 常重复，不重复花 KV/fetch 子请求
+    if (ctx.intelCache?.has(ip) && !options.force) return ctx.intelCache.get(ip);
+    const result = await cachedIpIntelUncached(ctx, ip, options);
+    if (ctx.intelCache) ctx.intelCache.set(ip, result);
+    return result;
+}
+
+async function cachedIpIntelUncached(ctx, ip, options = {}) {
+    // 未配置情报源时直接降级，不白花缓存 KV 读子请求
+    if (!ipIntelConfigured(ctx.nodeInspection)) {
+        return { status: 'not-configured', ip, intel: null, provider: null };
+    }
     const ttl = ctx.nodeInspection.cacheTtlSeconds.ipIntel;
     const key = ipIntelCacheKey(ip);
     if (!options.force && ttl > 0) {
@@ -243,6 +274,7 @@ export async function checkEntryIp(ctx, node, options = {}) {
     const resolution = await resolveEntryIps(endpoint.server, {
         settings: ctx.nodeInspection,
         fetchImpl: options.fetchImpl,
+        cache: ctx.dnsCache,
     });
     const entry = {
         status: 'unknown',
@@ -322,7 +354,9 @@ export async function checkEntryIp(ctx, node, options = {}) {
     return { fingerprint, ...entry };
 }
 
-async function maybeAutoExclude(ctx, node, availability) {
+async function maybeAutoExclude(ctx, node, availability, scope) {
+    // 自动排除仅真实代理检测失败触发；轻量/入口失败绝不排除（误报率高）。
+    if (scope !== 'real-proxy') return false;
     const { autoExcludeEnabled, autoExcludeFailureThreshold } = ctx.nodeInspection.blacklist;
     if (!autoExcludeEnabled) return false;
     if (availability.status !== 'unavailable') return false;
@@ -343,7 +377,10 @@ async function maybeAutoExclude(ctx, node, availability) {
                 sourceName: node.sourceName,
             },
         ],
-        { actor: 'auto', reason: `连续失败 ${availability.consecutiveFailures} 次自动排除` }
+        {
+            actor: 'auto',
+            reason: `真实代理检测连续失败 ${availability.consecutiveFailures} 次自动排除`,
+        }
     );
     if (excluded.length === 0) return false;
     ctx.blacklist = state;
@@ -358,6 +395,7 @@ export async function checkLightweight(ctx, node, options = {}) {
         settings: ctx.nodeInspection,
         fetchImpl: options.fetchImpl,
         connectImpl: options.connectImpl,
+        resolveCache: ctx.dnsCache,
     });
     const previous = ctx.inspection.nodes[node.fingerprint]?.availability;
     const availability = nextAvailabilityState(previous, result, {
@@ -386,8 +424,8 @@ export async function checkLightweight(ctx, node, options = {}) {
         { retentionDays: ctx.nodeInspection.historyRetentionDays }
     );
     if (options.persist !== false) await saveInspectionState(ctx.storage, ctx.inspection);
-    const autoExcluded = await maybeAutoExclude(ctx, node, availability);
-    return { fingerprint: node.fingerprint, result, availability, autoExcluded };
+    // 轻量失败不自动排除（见 availability.js），autoExcluded 恒为 false
+    return { fingerprint: node.fingerprint, result, availability, autoExcluded: false };
 }
 
 /** 真实代理检测：出口 IP/延迟/流媒体；未配置时不改节点状态。 */
@@ -447,7 +485,7 @@ export async function checkRealProxy(ctx, node, options = {}) {
         { retentionDays: ctx.nodeInspection.historyRetentionDays }
     );
     if (options.persist !== false) await saveInspectionState(ctx.storage, ctx.inspection);
-    const autoExcluded = await maybeAutoExclude(ctx, node, availability);
+    const autoExcluded = await maybeAutoExclude(ctx, node, availability, result.scope);
     return { fingerprint: node.fingerprint, result, availability, autoExcluded };
 }
 
@@ -460,23 +498,37 @@ const CHECKERS = {
 };
 
 /**
- * 执行批量任务（本地降级路径；Queues 消费者同样调用此函数）。
+ * 执行批量任务的一片（本地降级路径；Queues 消费者同样调用此函数）。
  * 任务项按指纹解析当前节点，解析不到记失败，不使用历史凭据。
+ * 每片至多 checkChunkSize(type) 项，剩余 pending 待续跑——
+ * 单请求子请求预算见 subrequest-budget.js，禁止整批 waitUntil。
  */
 export async function runInspectionTask(env, task, options = {}) {
     const ctx = options.ctx || (await loadInspectionContext(env, options.storage || null));
-    const inventory = await collectNodeInventory(env, ctx);
+    // 只收集本任务 pending 项涉及的来源；来源不明（旧任务）才全量收集
+    const pendingItems = task.items.filter((item) => item.status === 'pending');
+    const sourceIds = new Set(pendingItems.map((item) => item.sourceId).filter(Boolean));
+    const inventory = await collectNodeInventory(env, ctx, {
+        sourceIds: sourceIds.size === pendingItems.length ? sourceIds : null,
+    });
     const byFingerprint = new Map(inventory.map((node) => [node.fingerprint, node]));
     const checker = CHECKERS[task.type] || checkEntryIp;
     let taskState = await loadTaskState(ctx.storage);
+    // 取消请求可能由另一个请求写入：片首同步一次即可（片内至多
+    // chunkSize 项，跑完本片再响应取消，不再每项 KV 读+写回填）。
+    const stored = taskState.tasks.find((item) => item.id === task.id);
+    if (stored?.cancelRequested) task.cancelRequested = true;
+    task.concurrency = effectiveConcurrency(task.concurrency, task.total);
 
-    const persistProgress = async (current) => {
+    // 进度回填节流：旧实现每项 save+load 两次 KV 子请求，本身就
+    // 耗尽预算。改为每 4 项落一次盘，片末强制落盘（见下方）。
+    let sincePersist = 0;
+    const persistProgress = async (current, force = false) => {
+        sincePersist += 1;
+        if (!force && sincePersist < 4) return;
+        sincePersist = 0;
         taskState = upsertTask(taskState, current);
         await saveTaskState(ctx.storage, taskState);
-        // 取消请求可能由另一个请求写入存储，执行中定期同步
-        const latest = await loadTaskState(ctx.storage);
-        const stored = latest.tasks.find((item) => item.id === current.id);
-        if (stored?.cancelRequested) current.cancelRequested = true;
     };
 
     await runBatchTask(
@@ -490,8 +542,17 @@ export async function runInspectionTask(env, task, options = {}) {
             }
             await checker(ctx, node, { ...options, persist: false });
         },
-        { onProgress: persistProgress, sleep: options.sleep }
+        {
+            onProgress: (current) => persistProgress(current),
+            sleep: options.sleep,
+            // 单请求只跑一片（独立子请求预算），剩余 pending 由
+            // continue/队列重投续跑；显式传 maxItems 可覆盖（测试）。
+            maxItems: options.maxItems || checkChunkSize(task.type),
+        }
     );
+    // 片末强制回填：任务进度 + 本片检测结果一起落盘，后续片失败
+    // 也不丢已完成结果（旧实现整批跑完才存，一崩全丢且任务卡死）。
+    await persistProgress(task, true).catch(() => {});
     await saveInspectionState(ctx.storage, ctx.inspection);
     return task;
 }
@@ -548,6 +609,7 @@ export async function syncRefreshForSource(ctx, input = {}) {
               : [];
     const summary = await recordRefreshSummary(ctx, {
         sourceId,
+        sourceName: String(subscription.name || ''),
         policy: resolveRefreshPolicy(subscription, { blacklist: ctx.nodeInspection.blacklist }),
         previous,
         current,

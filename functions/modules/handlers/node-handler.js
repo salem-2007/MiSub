@@ -4,10 +4,7 @@
  */
 
 import { StorageFactory, SettingsCache } from '../../storage-adapter.js';
-import {
-    safeFetchSubscription,
-    readResponseArrayBufferWithLimit,
-} from '../security-utils.js';
+import { safeFetchSubscription, readResponseArrayBufferWithLimit } from '../security-utils.js';
 import { DEFAULT_SETTINGS, KV_KEY_SETTINGS } from '../config.js';
 import {
     createJsonResponse,
@@ -24,6 +21,7 @@ import {
     isNodePersistenceEnabled,
     refreshSubscriptionSnapshot,
 } from '../../services/node-persistence-service.js';
+import { mapWithConcurrency } from '../../services/fetch-utils.js';
 
 // 创建用于全局匹配的协议正则表达式
 const NODE_PROTOCOL_GLOBAL_REGEX = new RegExp(
@@ -195,21 +193,40 @@ export async function handleNodeCountRequest(request, env) {
 
             // cf 选项需传给 fetch() 而非 Request()：仅在用户显式启用跳过证书验证时传递
             const cfOptions = await resolveNodeCountFetchCfOptions(env);
-            const allowPrivateSubscriptionUrls =
-                await resolveAllowPrivateSubscriptionUrls(env);
-            const trafficRequest = safeFetchSubscription(
-                requestUrl,
-                { ...trafficFetchOptions, ...cfOptions },
-                { allowPrivate: allowPrivateSubscriptionUrls }
-            );
-            const nodeCountRequest = safeFetchSubscription(
-                requestUrl,
-                { ...fetchOptions, ...cfOptions },
-                { allowPrivate: allowPrivateSubscriptionUrls }
-            );
-
-            // 使用 Promise.allSettled 替换 Promise.all
-            const responses = await Promise.allSettled([trafficRequest, nodeCountRequest]);
+            const allowPrivateSubscriptionUrls = await resolveAllowPrivateSubscriptionUrls(env);
+            // 先只拉一次（节点 UA）：多数机场的响应头就带 subscription-userinfo，
+            // 旧实现无条件同 URL 并行拉两遍完整响应体，子请求与带宽翻倍，
+            // 且流量那份 body 从不读取也不取消。只有缺流量头时才补拉
+            // clash UA，且只读响应头、立即取消 body。
+            const [nodeCountResult] = await Promise.allSettled([
+                safeFetchSubscription(
+                    requestUrl,
+                    { ...fetchOptions, ...cfOptions },
+                    { allowPrivate: allowPrivateSubscriptionUrls, timeoutMs: 12000 }
+                ),
+            ]);
+            const countHasUserInfo =
+                nodeCountResult.status === 'fulfilled' &&
+                nodeCountResult.value.ok &&
+                Boolean(nodeCountResult.value.headers.get('subscription-userinfo'));
+            let trafficResult = nodeCountResult;
+            if (!countHasUserInfo) {
+                [trafficResult] = await Promise.allSettled([
+                    safeFetchSubscription(
+                        requestUrl,
+                        { ...trafficFetchOptions, ...cfOptions },
+                        { allowPrivate: allowPrivateSubscriptionUrls, timeoutMs: 12000 }
+                    ),
+                ]);
+                if (trafficResult.status === 'fulfilled') {
+                    try {
+                        await trafficResult.value.body?.cancel();
+                    } catch (_) {
+                        /* 忽略 */
+                    }
+                }
+            }
+            const responses = [trafficResult, nodeCountResult];
 
             // 1. 处理流量请求的结果
             // 辅助函数：从响应头提取用户信息
@@ -648,8 +665,11 @@ export async function handleBatchUpdateNodesRequest(request, env) {
         // D1 节点持久化：批量刷新的唯一数据源是快照，
         // 直接刷新快照并从快照回填订阅元数据，避免「先拉一遍再拉一遍」。
         if (isNodePersistenceEnabled(env, await resolveNodePersistenceSettings(env))) {
-            const persistenceResults = await Promise.all(
-                targetSubscriptions.map(async (subscription) => {
+            // 限并发 4：旧实现全部机场无界并行拉取，机场多时必爆 1102。
+            const persistenceResults = await mapWithConcurrency(
+                targetSubscriptions,
+                4,
+                async (subscription) => {
                     const refreshed = await refreshSubscriptionSnapshot(env, subscription, {
                         reason: 'batch-refresh',
                     });
@@ -662,7 +682,7 @@ export async function handleBatchUpdateNodesRequest(request, env) {
                         userInfo: refreshed.userInfo || null,
                         error: refreshed.error || null,
                     };
-                })
+                }
             );
             const ok = persistenceResults.filter((item) => item.success);
             return createJsonResponse({
@@ -684,10 +704,14 @@ export async function handleBatchUpdateNodesRequest(request, env) {
         }
 
         // 单个订阅超时时间（毫秒）
-        const SINGLE_SUB_TIMEOUT = 15000;
+        const SINGLE_SUB_TIMEOUT = 12000;
+        // 设置只读一次（旧实现每个机场都查一遍 SettingsCache/KV）。
+        const allowPrivateSubscriptionUrls = await resolveAllowPrivateSubscriptionUrls(env);
+        // 同 URL+UA 的重复订阅只拉一次、只解析一次。
+        const sharedBatchFetches = new Map();
 
-        // 并行获取所有订阅的节点（带超时）
-        const updatePromises = targetSubscriptions.map(async (subscription) => {
+        // 限并发 4 获取所有订阅的节点（旧实现无界 Promise.all 全并行）
+        const results = await mapWithConcurrency(targetSubscriptions, 4, async (subscription) => {
             try {
                 const effectiveUserAgent =
                     (typeof subscription.customUserAgent === 'string' &&
@@ -706,58 +730,72 @@ export async function handleBatchUpdateNodesRequest(request, env) {
                     );
                 }
 
-                const allowPrivateSubscriptionUrls =
-                    await resolveAllowPrivateSubscriptionUrls(env);
-                const response = await safeFetchSubscription(
-                    requestUrl,
-                    {
-                        headers: { 'User-Agent': effectiveUserAgent },
-                        cf: { insecureSkipVerify: true },
-                    },
-                    {
-                        allowPrivate: allowPrivateSubscriptionUrls,
-                        timeoutMs: SINGLE_SUB_TIMEOUT,
-                    }
-                );
-
-                if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-                }
-
-                const text = new TextDecoder('utf-8').decode(
-                    await readResponseArrayBufferWithLimit(response)
-                );
-
-                // 使用与预览功能相同的解码和节点统计逻辑
-                let nodeCount = 0;
-                try {
-                    // 使用 parseNodeList 函数，与预览功能完全一致
-                    const parsedNodes = parseNodeList(text);
-                    nodeCount = parsedNodes.length;
-                } catch (e) {
-                    // 解码失败，尝试简单统计
-                    console.error('Batch update decode error:', e);
-                    try {
-                        const cleanedText = text.replace(/\s/g, '');
-                        const base64Regex = /^[A-Za-z0-9+\/=]+$/;
-                        if (base64Regex.test(cleanedText) && cleanedText.length >= 20) {
-                            const binaryString = atob(cleanedText);
-                            const bytes = new Uint8Array(binaryString.length);
-                            for (let i = 0; i < binaryString.length; i++) {
-                                bytes[i] = binaryString.charCodeAt(i);
+                const dedupeKey = `${requestUrl}\n${effectiveUserAgent}`;
+                let sharedCount = sharedBatchFetches.get(dedupeKey);
+                if (!sharedCount) {
+                    sharedCount = (async () => {
+                        const response = await safeFetchSubscription(
+                            requestUrl,
+                            {
+                                headers: { 'User-Agent': effectiveUserAgent },
+                                cf: { insecureSkipVerify: true },
+                            },
+                            {
+                                allowPrivate: allowPrivateSubscriptionUrls,
+                                timeoutMs: SINGLE_SUB_TIMEOUT,
                             }
-                            const processedText = new TextDecoder('utf-8').decode(bytes);
-                            nodeCount = (processedText.match(NODE_PROTOCOL_GLOBAL_REGEX) || [])
-                                .length;
-                        } else {
-                            nodeCount = (text.match(NODE_PROTOCOL_GLOBAL_REGEX) || []).length;
-                        }
-                    } catch {
-                        // 如果都失败，使用原始文本进行统计
-                        nodeCount = (text.match(NODE_PROTOCOL_GLOBAL_REGEX) || []).length;
-                    }
-                }
+                        );
 
+                        if (!response.ok) {
+                            try {
+                                await response.body?.cancel();
+                            } catch (_) {
+                                /* 忽略 */
+                            }
+                            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+                        }
+
+                        const text = new TextDecoder('utf-8').decode(
+                            await readResponseArrayBufferWithLimit(response)
+                        );
+
+                        // 使用与预览功能相同的解码和节点统计逻辑
+                        let nodeCount = 0;
+                        try {
+                            // 使用 parseNodeList 函数，与预览功能完全一致
+                            const parsedNodes = parseNodeList(text);
+                            nodeCount = parsedNodes.length;
+                        } catch (e) {
+                            // 解码失败，尝试简单统计
+                            console.error('Batch update decode error:', e);
+                            try {
+                                const cleanedText = text.replace(/\s/g, '');
+                                const base64Regex = /^[A-Za-z0-9+\/=]+$/;
+                                if (base64Regex.test(cleanedText) && cleanedText.length >= 20) {
+                                    const binaryString = atob(cleanedText);
+                                    const bytes = new Uint8Array(binaryString.length);
+                                    for (let i = 0; i < binaryString.length; i++) {
+                                        bytes[i] = binaryString.charCodeAt(i);
+                                    }
+                                    const processedText = new TextDecoder('utf-8').decode(bytes);
+                                    nodeCount = (
+                                        processedText.match(NODE_PROTOCOL_GLOBAL_REGEX) || []
+                                    ).length;
+                                } else {
+                                    nodeCount = (text.match(NODE_PROTOCOL_GLOBAL_REGEX) || [])
+                                        .length;
+                                }
+                            } catch {
+                                // 如果都失败，使用原始文本进行统计
+                                nodeCount = (text.match(NODE_PROTOCOL_GLOBAL_REGEX) || []).length;
+                            }
+                        }
+
+                        return nodeCount;
+                    })();
+                    sharedBatchFetches.set(dedupeKey, sharedCount);
+                }
+                const nodeCount = await sharedCount;
                 return {
                     subscriptionId: subscription.id,
                     subscriptionName: subscription.name,
@@ -777,9 +815,6 @@ export async function handleBatchUpdateNodesRequest(request, env) {
                 };
             }
         });
-
-        // 等待所有更新完成
-        const results = await Promise.all(updatePromises);
 
         // 统计结果
         const successfulUpdates = results.filter((r) => r.success);

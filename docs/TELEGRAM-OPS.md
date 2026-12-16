@@ -10,7 +10,7 @@ MiSub 的 Telegram Bot 除了推送通知与节点导入，还可以在 Telegram
 - 所有写操作（删除、启停、改规则、改设置、导出备份等）都会先发确认按钮，
   点「确认执行」才真正执行；确认 5 分钟有效、一次性、绑定操作者本人。
 - 订阅链接、节点链接、Token、Key、服务器地址默认用 Telegram spoiler 打码
-  （点开才显示），可在设置里关闭：`/settings toggle telegramOps.spoilerSensitive`。
+  （点开才显示），可在机器人「设置 → Telegram → 敏感内容打码」按钮关闭。
 - 改管理员密码、Token 轮换、恢复出厂不在机器人内操作，只提示去网页端。
 - 审计日志不记录链接全文、Token、Key。
 
@@ -77,7 +77,7 @@ MiSub 的 Telegram Bot 除了推送通知与节点导入，还可以在 Telegram
 
 | 指令 | 说明 |
 | --- | --- |
-| `/subs [页]` | 订阅源卡片列表（每页 6 个，流量条+到期+预警） |
+| `/subs` / `/subs page <页>` | 订阅源卡片列表（每页 6 个，流量条+到期+预警；纯数字是序号详情，翻页用 page 或按钮） |
 | `/subs <序号\|名称>` | 详情卡片（链接打码） |
 | `/subs refresh [目标]` | 刷新订阅（无目标=全部，需确认） |
 | `/subs check [目标]` | 测活（不改数据） |
@@ -86,7 +86,7 @@ MiSub 的 Telegram Bot 除了推送通知与节点导入，还可以在 Telegram
 | `/subs add <链接>` | 添加订阅（需确认） |
 | `/subs search <词>` | 在订阅源里搜索 |
 | `/nodes ...` | 同上，对象为手动节点（check=延迟/IP 检测） |
-| `/profiles [页]` | 订阅组卡片列表（全部，含私有） |
+| `/profiles` / `/profiles page <页>` | 订阅组卡片列表（全部，含私有；纯数字是序号详情） |
 | `/profiles <序号\|名称>` `/profile <目标>` | 订阅组详情 |
 | `/profiles create <名称>` | 新建订阅组（需确认） |
 | `/profiles enable\|disable\|public\|private\|delete <目标>` | 启停/公开性/删除（需确认） |
@@ -94,7 +94,7 @@ MiSub 的 Telegram Bot 除了推送通知与节点导入，还可以在 Telegram
 | `/sub [目标] [格式]` | 复制订阅组链接（打码，只发白名单本人）；格式 clash/singbox/surge/loon/quanx/egern/base64/v2ray/shadowrocket |
 | `/profiles qr <目标>` | 订阅组链接二维码图片（本地生成，不经第三方） |
 | `/detail sub\|node\|profile <目标>` | 详情卡片 |
-| `/search <词>` | 跨订阅源/节点/订阅组搜索 |
+| `/search <词>` | 跨订阅源/节点/订阅组搜索（地区中英互搜：香港↔HK、台湾↔TW、日本↔JP） |
 | `/add <链接...>` | 添加订阅或节点（可多行，需确认） |
 | `/refresh [目标]` | 刷新订阅（需确认） |
 | `/check [目标]` | 订阅测活 |
@@ -140,10 +140,11 @@ MiSub 的 Telegram Bot 除了推送通知与节点导入，还可以在 Telegram
 
 | 指令 | 说明 |
 | --- | --- |
-| `/settings` | 设置总览卡片（密钥只显示掩码） |
-| `/settings basic\|public\|convert\|notify\|telegram\|ai\|inspect` | 分区查看：基础/公开页/转换/通知/Telegram/AI/节点检测 |
-| `/settings set <路径> <值>` | 修改设置（需确认），如 `/settings set FileName 我的订阅` |
-| `/settings toggle <路径>` | 布尔开关取反（需确认），如 `/settings toggle telegramOps.spoilerSensitive` |
+| `/settings` | 设置卡片：点分区（每页 7 项）→ 点项目，全部按钮修改（需确认） |
+
+开关点开/关，枚举点中文选项，数字点预设或自定义回复，文本/密钥点按钮后
+回复输入（密钥只显示末 4 位）。卡片只显示中文名、当前值与说明，不显示原始路径。
+旧的 `/settings set|toggle <路径>` 仍兼容，但不再推荐。
 
 受保护项不在机器人接入，只提示去网页端：管理员密码、`mytoken`、
 `profileToken`、Bot Token、通知 Chat ID、恢复出厂。
@@ -152,11 +153,9 @@ MiSub 的 Telegram Bot 除了推送通知与节点导入，还可以在 Telegram
 
 | 指令 | 说明 |
 | --- | --- |
-| `/ai` | AI 配置卡片（Key 掩码、请求头） |
-| `/ai set base\|key\|model <值>` | 修改 Base URL / Key / 模型（需确认） |
-| `/ai set enabled on\|off` | 启停 AI（需确认） |
-| `/ai header set <名称> <值>` / `header del <名称>` | 自定义请求头（需确认） |
-| `/ai test` / `/ai models` | 测试连接 / 列模型 |
+| `/ai` | AI 配置按钮卡：开关、改接口地址/密钥、换模型（点选）、请求头增删、测试连接（均需确认） |
+
+AI 自然语言回复的 Markdown 会转成 Telegram 格式（粗体/列表/代码）显示。
 
 环境变量 `AI_OPS_BASE_URL` / `AI_OPS_API_KEY` / `AI_OPS_MODEL` 优先于
 设置页配置，此时机器人内不可改 AI 配置。Base URL 填到 `/v1` 即可，
@@ -186,7 +185,7 @@ AI 也不能通过自然语言改密钥类设置。
 
 `/list`（节点/机场选择器）、`/stats`、`/info <序号>`、`/search <词>`、
 `/enable`、`/disable`、`/rename <序号> <名>`、`/delete <序号>`、
-`/sort name|protocol|time|status`、`/dup`、`/copy <序号>`、`/export [url]`、
+`/sort name|protocol|time|status`、`/dup`、`/copy <序号>`、`/export [url]`（文件发送+摘要卡片）、
 `/bind`、`/unbind`、`/groups [node|sub]`、`/grename <旧组> <新组>`、
 `/import <链接或 Base64>`。旧指令序号为订阅+节点混排，写操作同样走二次确认。
 

@@ -141,20 +141,51 @@ function withTimeout(promise, timeoutMs) {
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** 任务是否还有未处理项（分片续跑的游标即 pending 项本身）。 */
+export function taskHasMore(task) {
+    return (task?.items || []).some(
+        (item) => item.status === 'pending' || item.status === 'running'
+    );
+}
+
+// 重试只会重复烧子请求/时间的失败：单项超时、节点已不存在。
+const NON_RETRYABLE_CODES = new Set(['ITEM_TIMEOUT', 'NODE_NOT_FOUND']);
+
 /**
  * 本地执行任务。worker(item, task) 返回任意结果或抛错；
  * onProgress(task) 在每项完成后调用（调用方负责持久化进度）；
  * shouldCancel() 返回 true 时停止领取新项（已运行项自然结束）。
+ *
+ * options.maxItems：本请求只处理至多这么多 pending 项（分片），
+ * 剩余项保持 pending、任务保持 running，由下一次请求（continue /
+ * 队列重投）续跑——单请求子请求预算见 subrequest-budget.js。
+ * 不传则跑完整批（仅限小任务/测试，线上入口必须传）。
+ *
+ * onProgress 抛错（KV 写失败/子请求耗尽）不算单项失败、不触发
+ * 重跑 worker：旧实现把进度回填失败算进单项重试，最终整批抛错、
+ * 任务永久停在 running。进度持久化失败只丢进度展示，片末由
+ * 调用方再落一次盘。
  */
 export async function runBatchTask(task, worker, options = {}) {
     const sleep = options.sleep || defaultSleep;
     const onProgress = options.onProgress || (() => {});
     const shouldCancel = options.shouldCancel || (() => task.cancelRequested === true);
+    const reportProgress = async () => {
+        try {
+            await onProgress(task);
+        } catch {
+            /* 进度回填失败不拖垮检测本身 */
+        }
+    };
     task.status = 'running';
     task.startedAt = task.startedAt || new Date().toISOString();
-    await onProgress(task);
+    await reportProgress();
 
-    const pending = task.items.filter((item) => item.status === 'pending');
+    const maxItems =
+        Number.isFinite(options.maxItems) && options.maxItems > 0
+            ? Math.floor(options.maxItems)
+            : Infinity;
+    const pending = task.items.filter((item) => item.status === 'pending').slice(0, maxItems);
     let cursor = 0;
     const runItem = async (item) => {
         item.status = 'running';
@@ -171,10 +202,11 @@ export async function runBatchTask(task, worker, options = {}) {
                 item.finishedAt = new Date().toISOString();
                 task.succeeded += 1;
                 task.completed += 1;
-                await onProgress(task);
+                await reportProgress();
                 return;
             } catch (error) {
                 lastError = error;
+                if (NON_RETRYABLE_CODES.has(error?.code)) break;
                 if (attempt < task.maxRetries) await sleep(Math.min(5000, 500 * 2 ** attempt));
             }
         }
@@ -183,17 +215,20 @@ export async function runBatchTask(task, worker, options = {}) {
         item.finishedAt = new Date().toISOString();
         task.failed += 1;
         task.completed += 1;
-        await onProgress(task);
+        await reportProgress();
     };
 
     const lanes = Array.from(
         { length: Math.min(task.concurrency, pending.length || 1) },
         async () => {
-            while (cursor < pending.length) {
-                if (await shouldCancel()) return;
-                const item = pending[cursor];
+            for (;;) {
+                // 同步领取再 await：旧写法先 await shouldCancel 再领，
+                // 多 lane 在片尾会同时通过检查并领过界（item undefined）
+                const index = cursor;
                 cursor += 1;
-                await runItem(item);
+                if (index >= pending.length) return;
+                if (await shouldCancel()) return;
+                await runItem(pending[index]);
             }
         }
     );
@@ -205,12 +240,17 @@ export async function runBatchTask(task, worker, options = {}) {
             if (item.status === 'pending') item.status = 'cancelled';
         }
         task.status = 'cancelled';
+        task.finishedAt = new Date().toISOString();
+    } else if (taskHasMore(task)) {
+        // 本片跑完但还有 pending：保持 running 等续跑，不写 finishedAt
+        task.status = 'running';
+        task.finishedAt = null;
     } else {
         task.status =
             task.failed > 0 && task.succeeded === 0 && task.total > 0 ? 'failed' : 'completed';
+        task.finishedAt = new Date().toISOString();
     }
-    task.finishedAt = new Date().toISOString();
-    await onProgress(task);
+    await reportProgress();
     return task;
 }
 
