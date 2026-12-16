@@ -60,7 +60,7 @@ describe('output render cache', () => {
         }
         expect(renderCacheStats().entries).toBeLessThanOrEqual(8);
         expect(getCachedRender('k9', 1000)).not.toBeNull();
-        expect(getCachedRender('k9', 1000 + 61 * 1000)).toBeNull();
+        expect(getCachedRender('k9', 1000 + 11 * 60 * 1000)).toBeNull();
     });
 
     it('renderOutput serves second identical render from cache with fresh userinfo header', async () => {

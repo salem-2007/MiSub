@@ -30,6 +30,10 @@ import {
 } from './builtin-rules-provider.js';
 import yaml from 'js-yaml';
 
+// 移除控制字符，但保留换行(\n)、回车(\r)、制表符(\t)
+const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+const CONTROL_CHARS_TEST_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
+
 /**
  * 清理字符串中的控制字符（保留换行和制表符）
  * @param {string} str - 输入字符串
@@ -37,13 +41,16 @@ import yaml from 'js-yaml';
  */
 function cleanControlChars(str) {
     if (typeof str !== 'string') return str;
-    // 移除控制字符，但保留换行(\n)、回车(\r)、制表符(\t)
-    // eslint-disable-next-line no-control-regex
-    return str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+    // 无控制字符时原样返回，避免对大字符串做无谓的 replace 拷贝
+    if (!CONTROL_CHARS_TEST_RE.test(str)) return str;
+    return str.replace(CONTROL_CHARS_RE, '');
 }
 
 /**
  * 递归清理对象中所有字符串的控制字符
+ * 无控制字符时原样返回入参（不重建对象/数组）；只有真正清理到
+ * 内容时才懒拷贝，且拷贝结果与逐层重建的原实现一致（含键顺序与
+ * 清理后同名键的覆盖语义）。
  * @param {any} obj - 输入对象
  * @returns {any} 清理后的对象
  */
@@ -55,15 +62,42 @@ function deepCleanControlChars(obj) {
     }
 
     if (Array.isArray(obj)) {
-        return obj.map((item) => deepCleanControlChars(item));
+        let cleaned = null;
+        for (let i = 0; i < obj.length; i++) {
+            const item = obj[i];
+            const cleanedItem = deepCleanControlChars(item);
+            if (cleaned !== null) {
+                // slice 已含未变元素（含空洞），只覆写真正清理过的
+                if (cleanedItem !== item) cleaned[i] = cleanedItem;
+            } else if (cleanedItem !== item) {
+                cleaned = obj.slice();
+                cleaned[i] = cleanedItem;
+            }
+        }
+        return cleaned === null ? obj : cleaned;
     }
 
     if (typeof obj === 'object') {
-        const cleaned = {};
+        let cleaned = null;
+        let index = 0;
         for (const [key, value] of Object.entries(obj)) {
-            cleaned[cleanControlChars(key)] = deepCleanControlChars(value);
+            const cleanedKey = cleanControlChars(key);
+            const cleanedValue = deepCleanControlChars(value);
+            if (cleaned !== null) {
+                cleaned[cleanedKey] = cleanedValue;
+            } else if (cleanedKey !== key || cleanedValue !== value) {
+                cleaned = {};
+                // 回填此前已确认干净的前缀（键值未变），保持原键顺序
+                let prefixIndex = 0;
+                for (const [prefixKey, prefixValue] of Object.entries(obj)) {
+                    if (prefixIndex++ >= index) break;
+                    cleaned[prefixKey] = prefixValue;
+                }
+                cleaned[cleanedKey] = cleanedValue;
+            }
+            index++;
         }
-        return cleaned;
+        return cleaned === null ? obj : cleaned;
     }
 
     return obj;

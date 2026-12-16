@@ -44,7 +44,7 @@ function isAggregateNodeCacheKey(key) {
     );
 }
 
-async function readNodeCacheGeneration(storageAdapter) {
+export async function readNodeCacheGeneration(storageAdapter) {
     try {
         const value = await storageAdapter.get(NODE_CACHE_GENERATION_KEY);
         if (value === null || value === undefined || value === '') return null;
@@ -148,18 +148,21 @@ function isSubscriptionNodeCacheKey(key) {
  */
 export async function getCache(storageAdapter, cacheKey) {
     try {
-        const cached = await storageAdapter.get(cacheKey);
+        // 聚合缓存与世代号并行读，少一次串行存储往返。
+        const [cached, generation] = await Promise.all([
+            storageAdapter.get(cacheKey),
+            isAggregateNodeCacheKey(cacheKey)
+                ? readNodeCacheGeneration(storageAdapter)
+                : Promise.resolve(null),
+        ]);
         if (!cached) {
             return { data: null, status: 'miss' };
         }
 
         // 世代失效：保存后世代号变化，旧聚合缓存一律 miss（等价于旧的
         // 全量删除，但保存侧只花 1 次 put）。无世代号时兼容存量缓存。
-        if (isAggregateNodeCacheKey(cacheKey)) {
-            const generation = await readNodeCacheGeneration(storageAdapter);
-            if (generation && String(cached.generation ?? '') !== generation) {
-                return { data: null, status: 'miss' };
-            }
+        if (generation && String(cached.generation ?? '') !== generation) {
+            return { data: null, status: 'miss' };
         }
 
         const now = Date.now();

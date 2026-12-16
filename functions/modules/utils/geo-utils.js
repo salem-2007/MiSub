@@ -869,6 +869,32 @@ function parseHostPort(value) {
     return { server: segment, port: '' };
 }
 
+// 预计算扁平关键词表：模块加载时一次性算好 lowerKeyword / isShort，
+// 避免每次识别都 Object.entries(REGION_KEYWORDS) 并对每个关键词 toLowerCase。
+// 顺序与 REGION_KEYWORDS 的地区顺序、地区内关键词顺序完全一致，匹配优先级不变。
+const FLAT_REGION_NAMES = [];
+const FLAT_LOWER_KEYWORDS = [];
+const FLAT_IS_SHORT_KEYWORD = [];
+const REGION_LOWER_KEYWORDS = new Map();
+for (const [regionName, keywords] of Object.entries(REGION_KEYWORDS)) {
+    const lowerKeywords = [];
+    for (const keyword of keywords) {
+        const lowerKeyword = keyword.toLowerCase();
+        lowerKeywords.push(lowerKeyword);
+        FLAT_REGION_NAMES.push(regionName);
+        FLAT_LOWER_KEYWORDS.push(lowerKeyword);
+        // 短关键词（<=3 个字符的纯英文）要求匹配独立单词边界
+        FLAT_IS_SHORT_KEYWORD.push(lowerKeyword.length <= 3 && /^[a-z]+$/.test(lowerKeyword));
+    }
+    REGION_LOWER_KEYWORDS.set(regionName, lowerKeywords);
+}
+const LETTER_RE = /[a-z]/i;
+
+// 有界 memo：同一节点名在 isolate 存活期间重复渲染时直接命中；
+// 满了整体清空，避免无界增长。
+const REGION_MEMO_LIMIT = 20000;
+const regionMemo = new Map();
+
 /**
  * 从节点名称中识别地区
  * @param {string} nodeName - 节点名称
@@ -879,42 +905,56 @@ export function extractNodeRegion(nodeName) {
         return '其他';
     }
 
+    const memoized = regionMemo.get(nodeName);
+    if (memoized !== undefined) {
+        return memoized;
+    }
+
     const normalizedNodeName = nodeName.toLowerCase();
+    let result = '其他';
 
-    // 遍历所有地区关键词
-    for (const [regionName, keywords] of Object.entries(REGION_KEYWORDS)) {
-        for (const keyword of keywords) {
-            const lowerKeyword = keyword.toLowerCase();
+    // 遍历预计算的扁平关键词表（顺序优先，与原实现一致）
+    for (let i = 0; i < FLAT_LOWER_KEYWORDS.length; i++) {
+        const lowerKeyword = FLAT_LOWER_KEYWORDS[i];
+        if (lowerKeyword.length > normalizedNodeName.length) {
+            continue;
+        }
 
+        if (FLAT_IS_SHORT_KEYWORD[i]) {
             // 对于短关键词（2-3个字符的纯英文），要求匹配独立单词边界
             // 避免 "kristi" 匹配 "kr"，"user" 匹配 "us" 等误匹配
-            if (lowerKeyword.length <= 3 && /^[a-z]+$/i.test(lowerKeyword)) {
-                // 使用更兼容的方式检查单词边界（不使用 lookbehind）
-                const idx = normalizedNodeName.indexOf(lowerKeyword);
-                if (idx !== -1) {
-                    // 检查前一个字符
-                    const charBefore = idx > 0 ? normalizedNodeName[idx - 1] : '';
-                    const isLetterBefore = charBefore && /[a-z]/i.test(charBefore);
+            // 使用更兼容的方式检查单词边界（不使用 lookbehind）
+            // 注意：与原实现一致，只检查首次出现位置的边界
+            const idx = normalizedNodeName.indexOf(lowerKeyword);
+            if (idx !== -1) {
+                // 检查前一个字符
+                const charBefore = idx > 0 ? normalizedNodeName[idx - 1] : '';
+                const isLetterBefore = charBefore && LETTER_RE.test(charBefore);
 
-                    // 检查后一个字符
-                    const charAfter = normalizedNodeName[idx + lowerKeyword.length] || '';
-                    const isLetterAfter = charAfter && /[a-z]/i.test(charAfter);
+                // 检查后一个字符
+                const charAfter = normalizedNodeName[idx + lowerKeyword.length] || '';
+                const isLetterAfter = charAfter && LETTER_RE.test(charAfter);
 
-                    // 只有当前后都不是字母时才匹配
-                    if (!isLetterBefore && !isLetterAfter) {
-                        return regionName;
-                    }
+                // 只有当前后都不是字母时才匹配
+                if (!isLetterBefore && !isLetterAfter) {
+                    result = FLAT_REGION_NAMES[i];
+                    break;
                 }
-            } else {
-                // 对于长关键词或中文，直接使用 includes
-                if (normalizedNodeName.includes(lowerKeyword)) {
-                    return regionName;
-                }
+            }
+        } else {
+            // 对于长关键词或中文，直接使用 includes
+            if (normalizedNodeName.includes(lowerKeyword)) {
+                result = FLAT_REGION_NAMES[i];
+                break;
             }
         }
     }
 
-    return '其他';
+    if (regionMemo.size >= REGION_MEMO_LIMIT) {
+        regionMemo.clear();
+    }
+    regionMemo.set(nodeName, result);
+    return result;
 }
 
 /**
@@ -955,9 +995,20 @@ export function containsRegion(nodeName, region) {
     }
 
     const normalizedNodeName = nodeName.toLowerCase();
-    const keywords = REGION_KEYWORDS[region];
 
-    for (const keyword of keywords) {
+    // 复用预计算的小写关键词表
+    const lowerKeywords = REGION_LOWER_KEYWORDS.get(region);
+    if (lowerKeywords) {
+        for (const lowerKeyword of lowerKeywords) {
+            if (normalizedNodeName.includes(lowerKeyword)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // region 不是自有键（如继承属性、数组等会被强制转换的键）时走原逻辑
+    for (const keyword of REGION_KEYWORDS[region]) {
         if (normalizedNodeName.includes(keyword.toLowerCase())) {
             return true;
         }

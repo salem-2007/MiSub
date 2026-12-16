@@ -20,6 +20,7 @@ import { createDisguiseResponse } from '../disguise-page.js';
 import {
     generateCacheKey,
     setCache,
+    readNodeCacheGeneration,
     isSuspiciousNodeCountDrop,
     isLikelyPartialAggregateNodeList,
 } from '../../services/node-cache-service.js';
@@ -57,6 +58,13 @@ import {
     renderSurgeFromIniTemplate,
 } from './template-pipeline.js';
 import { handleProfileMode } from './profile-handler.js';
+import {
+    buildRenderStoreKey,
+    readRenderStoreMeta,
+    readRenderStoreContent,
+    writeRenderStore,
+    triggerRenderRevalidate,
+} from './render-cache-store.js';
 import { getBuiltinTemplate } from './builtin-template-registry.js';
 import { assertPublicNetworkUrl } from '../security-utils.js';
 import { timingSafeEqualSync } from '../security/crypto-utils.js';
@@ -124,6 +132,23 @@ export function isEtagMatch(request, etag) {
         .split(',')
         .map((part) => part.trim().replace(/^W\//, ''))
         .includes(etag);
+}
+
+/**
+ * 渲染结果回写持久缓存（waitUntil，不阻塞响应）。
+ * 只写快路径同指纹的条目；写失败静默，下次拉取重试。
+ */
+export function queueRenderStoreWrite(context, storageAdapter, entry) {
+    const store = context?.__renderStore;
+    if (!store?.key || !entry?.content) return false;
+    const { ['Subscription-Userinfo']: _ignored, ...headers } = entry.headers || {};
+    const write = writeRenderStore(storageAdapter, store.key, {
+        ...entry,
+        headers,
+        generation: store.generation ?? null,
+    });
+    if (context && typeof context.waitUntil === 'function') context.waitUntil(write);
+    return true;
 }
 
 // 优先走行级写入；D1 上直接 put(KV_KEY_PROFILES) 会写进 legacy 'main' 行，与行级数据打架
@@ -798,6 +823,7 @@ export async function handleMisubRequest(context) {
     const shouldSkipLogging = shouldSkipAccessLog(userAgentHeader);
 
     let targetMisubs;
+    let loadTargetMisubs = null;
     let subName = config.FileName;
     let isProfileExpired = false; // Moved declaration here
 
@@ -864,6 +890,8 @@ export async function handleMisubRequest(context) {
                 ]; // Set expired node as the only targetMisub
             } else {
                 subName = profile.name;
+                // 关联订阅延迟加载：持久渲染缓存命中时不读几百条订阅记录。
+                loadTargetMisubs = async () => {
                 targetMisubs = [];
                 const relatedIds = [
                     ...(Array.isArray(profile.subscriptions)
@@ -961,11 +989,14 @@ export async function handleMisubRequest(context) {
                         }
                     }
                 }
+                            return targetMisubs;
+                };
             }
             // [新增] 增加订阅组下载计数
             // 仅在非回调请求时及非内部请求时增加计数(避免重复计数)
             // 且仅当开启访问日志时才计数
             if (
+                !context.__renderRevalidate &&
                 !url.searchParams.has('callback_token') &&
                 !shouldSkipLogging &&
                 config.enableAccessLog
@@ -993,7 +1024,10 @@ export async function handleMisubRequest(context) {
                 new Response('Not Found', { status: 404 })
             );
         }
-        targetMisubs = (await loadAllMisubs()).filter((s) => s.enabled);
+        loadTargetMisubs = async () => {
+            targetMisubs = (await loadAllMisubs()).filter((s) => s.enabled);
+            return targetMisubs;
+        };
         initEngineFlags(null);
     }
 
@@ -1006,6 +1040,232 @@ export async function handleMisubRequest(context) {
         // Removed the premature LogService.addLog here.
         // We will pass the log metadata to generateCombinedNodeList (or log manually for cache hits)
         // to ensure we have the correct stats and avoid duplicates.
+    }
+
+    const profileSub = currentProfile?.subconverter || {};
+    const globalSub = config.subconverter || {};
+
+    const globalTemplateUrl = resolveTemplateUrl(
+        config.transformConfigMode,
+        config.transformConfig,
+        ''
+    );
+    const templateUrl = currentProfile
+        ? resolveTemplateUrl(
+              currentProfile.transformConfigMode,
+              currentProfile.transformConfig,
+              globalTemplateUrl
+          )
+        : globalTemplateUrl;
+    const templateSource = resolveTemplateSource(templateUrl);
+
+    // [逻辑统一] 规则等级：URL 参数 > 订阅组设置 > 全局设置 > 默认值 (std)
+    // [重要变更] 如果使用了远程自定义配置 (templateSource.kind === 'remote')，则完全禁用内置等级 (强制为 none)
+    const resolvedProfileLevel = currentProfile?.ruleLevel || currentProfile?.clashRuleLevel || '';
+    const resolvedGlobalLevel = config.ruleLevel || config.clashRuleLevel || 'std';
+
+    let ruleLevel;
+    if (templateSource.kind === 'remote' || templateSource.kind === 'custom') {
+        ruleLevel = 'none';
+    } else {
+        ruleLevel =
+            url.searchParams.get('level') ||
+            url.searchParams.get('ruleLevel') ||
+            resolvedProfileLevel ||
+            resolvedGlobalLevel;
+    }
+
+    // 按请求方地理位置决定规则源下载链路：国内走 gh-proxy 加速，国外直连 GitHub。
+    // Cloudflare 生产环境始终提供 request.cf.country；缺失（本地开发等）时按国内处理，
+    // gh-proxy 对国外请求同样可用，仅多一跳代理。
+    const clientCountryCode = String(
+        request.cf?.country || request.headers.get('CF-IPCountry') || ''
+    ).toUpperCase();
+    const isChinaClient = clientCountryCode ? clientCountryCode === 'CN' : true;
+
+
+    // === 持久渲染缓存快路径（SWR）===
+    // 大订阅（5000+ 节点）全量渲染远超 Workers CPU 预算，是拉取概率
+    // 503 的主因。命中时不读关联订阅、不读聚合缓存、不渲染；
+    // stale 先回旧正文，后台重渲染覆盖。refresh/nocache 绕过读但回写。
+    const urlNodeOverridesEarly = hasUrlNodeOverrides(url.searchParams);
+    const renderStoreEligible =
+        !isExternalMode &&
+        !isProfileExpired &&
+        !urlList &&
+        !urlNodeOverridesEarly &&
+        !url.searchParams.has('debug') &&
+        !url.searchParams.has('callback_token') &&
+        (targetFormat === 'base64' ||
+            targetFormat === 'clash' ||
+            targetFormat === 'egern' ||
+            targetFormat.startsWith('surge') ||
+            targetFormat === 'loon' ||
+            targetFormat === 'quanx' ||
+            targetFormat === 'singbox' ||
+            targetFormat === 'sing-box');
+    let renderStore = null;
+    if (renderStoreEligible) {
+        const generation = await readNodeCacheGeneration(storageAdapter);
+        const excludedParams = new Set([
+            'token',
+            'profile',
+            'refresh',
+            'nocache',
+            'debug',
+            'callback_token',
+        ]);
+        const paramsPart = [...url.searchParams.entries()]
+            .filter(([k]) => !excludedParams.has(k))
+            .map(([k, v]) => `${k}=${v}`)
+            .sort()
+            .join('&');
+        const key = buildRenderStoreKey({
+            identity: currentProfile ? `profile:${currentProfile.id}` : 'token',
+            targetFormat,
+            subName,
+            ruleLevel,
+            templateSource,
+            params: paramsPart,
+            ua: hashString(userAgentHeader),
+            isMeta: isMetaCore(userAgentHeader, url.searchParams),
+            addFlagEmoji: resolveAddFlagEmoji(currentProfile, config) ?? null,
+            skipCertVerify: urlScv !== null ? urlScv === 'true' || urlScv === '1' : shouldSkipCertificateVerify,
+            enableUdp: urlUdp !== null ? urlUdp === 'true' || urlUdp === '1' : shouldEnableUdp,
+            enableTfo: urlTfo === 'true' || urlTfo === '1',
+            managedConfigUrl: buildManagedConfigUrl(request.url),
+            rules: buildRulesCacheFingerprint(currentProfile, config),
+            profile: currentProfile
+                ? {
+                      name: currentProfile.name,
+                      expiresAt: currentProfile.expiresAt || '',
+                      subscriptions: currentProfile.subscriptions || [],
+                      manualNodes: currentProfile.manualNodes || [],
+                      subProfiles: currentProfile.subProfiles || [],
+                      operators: currentProfile.operators || [],
+                      include: currentProfile.include || '',
+                      exclude: currentProfile.exclude || '',
+                      nodeTransform: currentProfile.nodeTransform || null,
+                      nodeTransformPresetId: currentProfile.nodeTransformPresetId || '',
+                      prefixSettings: currentProfile.prefixSettings || null,
+                      transformConfigMode: currentProfile.transformConfigMode || '',
+                      transformConfig: currentProfile.transformConfig || '',
+                      ruleLevel: currentProfile.ruleLevel || '',
+                      clashRuleLevel: currentProfile.clashRuleLevel || '',
+                      subconverter: currentProfile.subconverter || null,
+                  }
+                : null,
+            config: {
+                UpdateInterval: config.UpdateInterval || 24,
+                clashEnhance: config.clashEnhance || null,
+                customDnsOverride: config.customDnsOverride || '',
+                dnsMode: config.dnsMode || '',
+                regionOverrides: config.regionOverrides || [],
+                builtinSkipCertVerify: Boolean(config.builtinSkipCertVerify),
+                builtinEnableUdp: Boolean(config.builtinEnableUdp),
+                enableTrafficNode: config.enableTrafficNode === true,
+                transformConfigMode: config.transformConfigMode || '',
+                transformConfig: config.transformConfig || '',
+                ruleLevel: config.ruleLevel || '',
+                clashRuleLevel: config.clashRuleLevel || '',
+                mergeExpireStrategy: config.mergeExpireStrategy || '',
+                isChinaClient,
+            },
+        });
+        renderStore = { key, generation };
+        context.__renderStore = renderStore;
+
+        const bypassRead =
+            context.__bypassRenderCache ||
+            url.searchParams.has('refresh') ||
+            url.searchParams.has('nocache');
+        if (!bypassRead) {
+            const hit = await readRenderStoreMeta(storageAdapter, key, { generation });
+            if (hit) {
+                const { meta, state } = hit;
+                const responseHeaders = new Headers({
+                    'Content-Disposition': buildContentDispositionHeader(subName),
+                    'Content-Type': meta.contentType || 'text/plain; charset=utf-8',
+                    'Cache-Control': 'no-store, no-cache',
+                    'X-MiSub-Mode':
+                        targetFormat === 'base64' ? 'render-cache-base64' : `builtin-${targetFormat}`,
+                    'X-Cache-Status': state === 'fresh' ? 'RENDER-HIT' : 'RENDER-STALE',
+                    'X-Node-Count': String(meta.nodeCount || 0),
+                });
+                Object.entries(meta.headers || {}).forEach(([k, v]) => {
+                    if (k.toLowerCase() !== 'subscription-userinfo') responseHeaders.set(k, v);
+                });
+                if (meta.userInfoHeader) {
+                    responseHeaders.set('Subscription-Userinfo', meta.userInfoHeader);
+                    responseHeaders.set(
+                        'Profile-Update-Interval',
+                        String(config.UpdateInterval || 24)
+                    );
+                }
+                if (meta.etag) responseHeaders.set('ETag', meta.etag);
+
+                if (state === 'stale') {
+                    triggerRenderRevalidate(context, key, () =>
+                        handleMisubRequest({
+                            ...context,
+                            __bypassRenderCache: true,
+                            __renderRevalidate: true,
+                        })
+                    );
+                }
+                if (meta.etag && isEtagMatch(request, meta.etag)) {
+                    return new Response(null, { status: 304, headers: responseHeaders });
+                }
+                const content = await readRenderStoreContent(storageAdapter, key, meta);
+                if (content !== null) {
+                    if (!shouldSkipLogging && !context.__renderRevalidate) {
+                        const clientIp =
+                            request.headers.get('CF-Connecting-IP') ||
+                            request.headers.get('X-Real-IP') ||
+                            request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+                            'N/A';
+                        context.generationStats = {
+                            totalNodes: meta.nodeCount || 0,
+                            sourceCount: 0,
+                            successCount: meta.nodeCount || 0,
+                            failCount: 0,
+                            duration: 0,
+                        };
+                        context.waitUntil(
+                            sendEnhancedTgNotification(
+                                config,
+                                '🛰️ <b>订阅被访问</b> (渲染缓存)',
+                                clientIp,
+                                `<b>域名:</b> <code>${tgEscape(url.hostname)}</code>\n<b>请求格式:</b> <code>${tgEscape(targetFormat)}</code>\n<b>客户端:</b> <code>${tgEscape(userAgentHeader)}</code>\n<b>订阅组:</b> <code>${tgEscape(subName)}</code>\n<b>节点数:</b> <code>${meta.nodeCount || 0}</code>`
+                            )
+                        );
+                        if (config.enableAccessLog) {
+                            logAccessSuccess({
+                                context,
+                                env,
+                                request,
+                                userAgentHeader,
+                                targetFormat:
+                                    targetFormat === 'base64'
+                                        ? 'base64'
+                                        : `builtin-${targetFormat}`,
+                                token,
+                                profileIdentifier,
+                                profileId: currentProfile?.id,
+                                subName,
+                                domain: url.hostname,
+                            });
+                        }
+                    }
+                    return new Response(content, { headers: responseHeaders });
+                }
+                // 分块缺失：回退正常渲染并回写修复
+            }
+        }
+    }
+
+    if (loadTargetMisubs) {
+        await loadTargetMisubs();
     }
 
     let prependedContentForSubconverter = '';
@@ -1052,47 +1312,6 @@ export async function handleMisubRequest(context) {
         }
     }
 
-    const profileSub = currentProfile?.subconverter || {};
-    const globalSub = config.subconverter || {};
-
-    const globalTemplateUrl = resolveTemplateUrl(
-        config.transformConfigMode,
-        config.transformConfig,
-        ''
-    );
-    const templateUrl = currentProfile
-        ? resolveTemplateUrl(
-              currentProfile.transformConfigMode,
-              currentProfile.transformConfig,
-              globalTemplateUrl
-          )
-        : globalTemplateUrl;
-    const templateSource = resolveTemplateSource(templateUrl);
-
-    // [逻辑统一] 规则等级：URL 参数 > 订阅组设置 > 全局设置 > 默认值 (std)
-    // [重要变更] 如果使用了远程自定义配置 (templateSource.kind === 'remote')，则完全禁用内置等级 (强制为 none)
-    const resolvedProfileLevel = currentProfile?.ruleLevel || currentProfile?.clashRuleLevel || '';
-    const resolvedGlobalLevel = config.ruleLevel || config.clashRuleLevel || 'std';
-
-    let ruleLevel;
-    if (templateSource.kind === 'remote' || templateSource.kind === 'custom') {
-        ruleLevel = 'none';
-    } else {
-        ruleLevel =
-            url.searchParams.get('level') ||
-            url.searchParams.get('ruleLevel') ||
-            resolvedProfileLevel ||
-            resolvedGlobalLevel;
-    }
-
-    // 按请求方地理位置决定规则源下载链路：国内走 gh-proxy 加速，国外直连 GitHub。
-    // Cloudflare 生产环境始终提供 request.cf.country；缺失（本地开发等）时按国内处理，
-    // gh-proxy 对国外请求同样可用，仅多一跳代理。
-    const clientCountryCode = String(
-        request.cf?.country || request.headers.get('CF-IPCountry') || ''
-    ).toUpperCase();
-    const isChinaClient = clientCountryCode ? clientCountryCode === 'CN' : true;
-
     // === 缓存机制：快速响应客户端请求 ===
     const cacheKey = generateCacheKey(
         profileIdentifier ? 'profile' : 'token',
@@ -1102,7 +1321,7 @@ export async function handleMisubRequest(context) {
     // 检查是否强制刷新（通过 URL 参数）
     // URL 节点覆盖参数（include/exclude/rename/emoji）必须绕过聚合缓存，
     // 且其结果不能写回缓存污染正常请求。
-    const urlNodeOverrides = hasUrlNodeOverrides(url.searchParams);
+    const urlNodeOverrides = urlNodeOverridesEarly;
     const forceRefresh =
         url.searchParams.has('refresh') ||
         url.searchParams.has('nocache') ||
@@ -1545,8 +1764,21 @@ export async function handleMisubRequest(context) {
             return new Response(null, { status: 304, headers });
         }
 
+        queueRenderStoreWrite(context, storageAdapter, {
+            content: base64Content,
+            contentType: 'text/plain; charset=utf-8',
+            headers: {},
+            etag: base64Etag,
+            nodeCount,
+            userInfoHeader,
+        });
+
         // [Deferred Logging] Log Success for Base64 (Direct Return)
-        if (!url.searchParams.has('callback_token') && !shouldSkipLogging) {
+        if (
+            !context.__renderRevalidate &&
+            !url.searchParams.has('callback_token') &&
+            !shouldSkipLogging
+        ) {
             // 发送 Telegram 通知（独立于访问日志开关，只需配置 BotToken 和 ChatID）
             const clientIp =
                 request.headers.get('CF-Connecting-IP') ||
@@ -1678,11 +1910,25 @@ export async function handleMisubRequest(context) {
             Object.entries(cacheHeaders).forEach(([key, value]) => responseHeaders.set(key, value));
             const contentEtag = buildContentEtag(finalContent || '');
             responseHeaders.set('ETag', contentEtag);
+            if (!urlList) {
+                queueRenderStoreWrite(context, storageAdapter, {
+                    content: finalContent || '',
+                    contentType: contentType || 'text/plain; charset=utf-8',
+                    headers: resultHeaders,
+                    etag: contentEtag,
+                    nodeCount,
+                    userInfoHeader,
+                });
+            }
             if (isEtagMatch(request, contentEtag)) {
                 return new Response(null, { status: 304, headers: responseHeaders });
             }
 
-            if (!url.searchParams.has('callback_token') && !shouldSkipLogging) {
+            if (
+                !context.__renderRevalidate &&
+                !url.searchParams.has('callback_token') &&
+                !shouldSkipLogging
+            ) {
                 const clientIp =
                     request.headers.get('CF-Connecting-IP') ||
                     request.headers.get('X-Real-IP') ||

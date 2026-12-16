@@ -10,16 +10,17 @@
  * 约束：
  * - 只存 isolate 内存，不写 KV/D1（不烧写配额、不引入跨请求陈旧数据）；
  * - 条目数与总字节数双上限，防止大输出把 isolate 内存（128MB）撑爆；
- * - TTL 60 秒：远程/自定义模板内容变化最多晚 60 秒生效
+ * - TTL 10 分钟：远程/自定义模板内容变化最多晚 10 分钟生效（持久层另有 SWR）
  *   （模板本身已有 5 分钟 revalidate 缓存，见 transform-template-cache）；
  * - 缓存键必须覆盖所有影响输出的输入（节点列表、格式、渲染选项、
  *   模板来源、订阅名、managed URL、UpdateInterval），宁可多算不可串配置。
  */
 
-export const RENDER_CACHE_TTL_MS = 60 * 1000;
+// 5478 节点 Clash 输出约 2.6MB：旧上限 2MB 让大订阅永远存不进内存缓存。
+export const RENDER_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_ENTRIES = 8;
-const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
-const MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 24 * 1024 * 1024;
+const MAX_ENTRY_BYTES = 8 * 1024 * 1024;
 
 /** 双路 FNV-1a（不同种子/乘数），碰撞概率足够低且纯同步、无 crypto 开销。 */
 export function hashString(text) {
