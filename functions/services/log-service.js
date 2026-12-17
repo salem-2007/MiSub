@@ -11,9 +11,9 @@ const LOG_BUCKET_PREFIX = 'misub_system_logs:';
 const MAX_LOG_ENTRIES = 200;
 const MAX_LOG_AGE_DAYS = 30;
 const MAX_LOG_AGE_MS = MAX_LOG_AGE_DAYS * 24 * 60 * 60 * 1000;
-const SUCCESS_LOG_COOLDOWN_MS = 5 * 60 * 1000;
-const ERROR_LOG_COOLDOWN_MS = 60 * 1000;
-const MAX_PERSISTED_LOGS_PER_MINUTE = 12;
+const SUCCESS_LOG_COOLDOWN_MS = 60 * 60 * 1000; // 自动流程瘦身：成功访问日志同指纹 1 小时最多落盘 1 条
+const ERROR_LOG_COOLDOWN_MS = 10 * 60 * 1000; // 错误日志同指纹 10 分钟最多落盘 1 条
+const MAX_PERSISTED_LOGS_PER_MINUTE = 2; // 成功日志落盘上限 2 条/分钟（手动审计日志 full 模式不受限）
 
 export function anonymizeLogToken(value, type = 'token') {
     const text = String(value ?? '');
@@ -248,10 +248,6 @@ export const LogService = {
             await storage.put(bucketKey, logs);
 
             const bucketIndex = await getLogBucketIndex(storage);
-            if (!bucketIndex.includes(bucketKey)) {
-                bucketIndex.push(bucketKey);
-            }
-
             const validBucketKeys = bucketIndex.filter((key) => {
                 const suffix = key.replace(LOG_BUCKET_PREFIX, '');
                 const bucketTime = Date.parse(`${suffix}T00:00:00Z`);
@@ -260,8 +256,17 @@ export const LogService = {
                     now - bucketTime <= MAX_LOG_AGE_MS + 24 * 60 * 60 * 1000
                 );
             });
+            if (!validBucketKeys.includes(bucketKey)) {
+                validBucketKeys.push(bucketKey);
+            }
 
-            await saveLogBucketIndex(storage, validBucketKeys);
+            // 索引没变（同一天内绝大多数刷盘）就别重写，白吃写额度
+            const indexUnchanged =
+                validBucketKeys.length === bucketIndex.length &&
+                validBucketKeys.every((key) => bucketIndex.includes(key));
+            if (!indexUnchanged) {
+                await saveLogBucketIndex(storage, validBucketKeys);
+            }
         } catch (error) {
             console.error('[LogService] Failed to flush batch logs:', error);
             // 写入失败时尝试把日志塞回队列前部
