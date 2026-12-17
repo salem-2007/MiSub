@@ -20,6 +20,15 @@ const DATA_KEYS = {
     PROFILE_DOWNLOAD_COUNT_PREFIX: 'misub_profile_download_count_',
 };
 
+/** 键序无关的稳定序列化，用于判断一行数据是否真的变了 */
+function stableStringify(value) {
+    if (value === null || value === undefined) return '';
+    if (typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+}
+
 const D1_COLLECTION_CACHE_TTL_MS = 30 * 1000;
 const d1CollectionCaches = new WeakMap();
 
@@ -391,12 +400,24 @@ class KVStorageAdapter {
         return all.filter((item) => idSet.has(item.id));
     }
 
+    /**
+     * KV 无行级写，整表一个 put；但集合未变时跳过，省每日写额度
+     * （TG 机器人等路径常把读到的集合原样回写）。
+     */
+    async _putAllIfChanged(key, items) {
+        const current = await this.get(key);
+        if (Array.isArray(current) && stableStringify(current) === stableStringify(items)) {
+            return true;
+        }
+        return this.put(key, items);
+    }
+
     async putAllSubscriptions(items) {
-        return this.put(DATA_KEYS.SUBSCRIPTIONS, items);
+        return this._putAllIfChanged(DATA_KEYS.SUBSCRIPTIONS, items);
     }
 
     async putAllProfiles(items) {
-        return this.put(DATA_KEYS.PROFILES, items);
+        return this._putAllIfChanged(DATA_KEYS.PROFILES, items);
     }
 }
 
@@ -845,22 +866,71 @@ class D1StorageAdapter {
     }
 
     /**
-     * 全量替换集合。旧实现只 upsert 不删除：TG/网页删掉的订阅源、节点、
-     * 订阅组下次读取又从旧行「复活」，且 legacy main 数组行会带回旧数据。
-     * 这里 upsert 当前项后，删除不在列表中的行与 main 行。
+     * 全量替换集合，但只写真正变化的行。
+     * 旧实现每次把整表 upsert 一遍：700+ 条订阅时单次操作写 700 多行
+     * （连 updated_at 索引约翻倍），TG 机器人几十次操作就能吃掉 D1
+     * 免费版每日 10 万行写入额度的大半，保存被拦、队列冻结。
+     * 现在先读现有行做 diff：未变行零写入，变化/新增行批量 upsert，
+     * 不在列表中的行与 legacy main 数组行删除（防删掉的数据「复活」）。
+     * 无变化时整表零写入。
      */
     async _replaceAllRows(table, items, putOne) {
         const keepIds = new Set(items.map((item) => String(item?.id || '')).filter(Boolean));
-        // 批量写：一批一次子请求，逐条并行 put 在节点多时会爆子请求额度
-        if (typeof this.db.batch === 'function') {
-            await this.putItemsBatch(table, items);
-        } else {
-            await Promise.all(items.map((item) => putOne(item)));
+        const existing = await this.db.prepare(`SELECT id, data FROM ${table}`).all();
+        const existingRows = existing?.results || [];
+
+        // 现有行展开成 id -> 稳定序列化；legacy main 等数组行展开其条目参与比对，
+        // 但条目若只有数组行、没有自己的行，仍须落行——否则删掉 main 后数据就没了。
+        const existingById = new Map();
+        const ownRowIds = new Set();
+        for (const row of existingRows) {
+            let parsed = null;
+            try {
+                parsed = JSON.parse(row.data);
+            } catch {
+                parsed = null; // 坏行不参与比对，对应条目会被当作变化重写
+            }
+            if (Array.isArray(parsed)) {
+                for (const entry of parsed) {
+                    if (entry?.id && !existingById.has(String(entry.id))) {
+                        existingById.set(String(entry.id), stableStringify(entry));
+                    }
+                }
+            } else if (parsed && typeof parsed === 'object') {
+                existingById.set(String(row.id), stableStringify(parsed));
+                ownRowIds.add(String(row.id));
+            }
         }
-        const existing = await this.db.prepare(`SELECT id FROM ${table}`).all();
-        const staleIds = (existing?.results || [])
+
+        const changedItems = [];
+        const lastById = new Map();
+        for (const item of items) {
+            const id = String(item?.id || '');
+            if (!id) {
+                changedItems.push(item); // 无 id 条目保持旧行为：直接交给 upsert
+                continue;
+            }
+            lastById.set(id, item); // 重复 id 只写一次（末个为准，与读侧去重一致）
+        }
+        for (const [id, item] of lastById) {
+            if (!ownRowIds.has(id) || existingById.get(id) !== stableStringify(item)) {
+                changedItems.push(item);
+            }
+        }
+
+        const staleIds = existingRows
             .map((row) => String(row.id))
             .filter((id) => !keepIds.has(id));
+
+        if (changedItems.length === 0 && staleIds.length === 0) {
+            return true; // 无变化零写入
+        }
+        // 批量写：一批一次子请求，逐条并行 put 在节点多时会爆子请求额度
+        if (typeof this.db.batch === 'function') {
+            await this.putItemsBatch(table, changedItems);
+        } else {
+            await Promise.all(changedItems.map((item) => putOne(item)));
+        }
         await this.deleteItemsBatch(table, staleIds);
         return true;
     }
