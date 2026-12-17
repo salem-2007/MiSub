@@ -118,12 +118,30 @@ export async function writeRenderStore(storageAdapter, key, entry = {}) {
         for (let i = 0; i < content.length; i += RENDER_STORE_CHUNK_CHARS) {
             chunks.push(content.slice(i, i + RENDER_STORE_CHUNK_CHARS));
         }
-        // 分块存 JSON 字符串：D1 适配器 get 恒 JSON.parse，裸文本会读成 null。
-        await Promise.all(
-            chunks.map((chunk, i) => putWithTtl(storageAdapter, chunkKey(key, i), JSON.stringify(chunk)))
-        );
+        // 内容未变（etag+长度+块数一致）只刷新 meta，不重写分块：
+        // 每次保存都会 bump 世代号使缓存失效，拉取重渲染后若输出没变，
+        // 旧实现仍把数 MB 分块整份重写，白吃 D1 行写/KV put 额度。
+        // 但分块有自己的 TTL：距上次写分块超过半个 MAX_AGE 时必须整份
+        // 重写，否则 meta 续命而分块先过期，正文永远拼不出来。
+        const now = entry.createdAt || Date.now();
+        const chunksWrittenAt = Number(previous?.chunksWrittenAt) || Number(previous?.createdAt) || 0;
+        const contentUnchanged =
+            previous &&
+            entry.etag &&
+            previous.etag === entry.etag &&
+            Number(previous.contentLength) === content.length &&
+            Number(previous.chunks) === chunks.length &&
+            chunksWrittenAt > 0 &&
+            now - chunksWrittenAt < RENDER_STORE_MAX_AGE_MS / 2;
+        if (!contentUnchanged) {
+            // 分块存 JSON 字符串：D1 适配器 get 恒 JSON.parse，裸文本会读成 null。
+            await Promise.all(
+                chunks.map((chunk, i) => putWithTtl(storageAdapter, chunkKey(key, i), JSON.stringify(chunk)))
+            );
+        }
         const meta = {
-            createdAt: entry.createdAt || Date.now(),
+            createdAt: now,
+            chunksWrittenAt: contentUnchanged ? chunksWrittenAt : now,
             generation: entry.generation ?? null,
             contentType: entry.contentType || 'text/plain; charset=utf-8',
             headers: entry.headers || {},

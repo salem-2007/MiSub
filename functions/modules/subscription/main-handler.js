@@ -29,11 +29,7 @@ import { resolvePublicProfile } from './profile-resolver.js';
 import { resolveNodeListWithCache } from './cache-manager.js';
 import { ProcessorService } from '../../services/processor-service.js';
 import { logAccessSuccess, shouldSkipLogging as shouldSkipAccessLog } from './access-logger.js';
-import {
-    isNodePersistenceEnabled,
-    maybeContinueBackfill,
-    maybeRefreshDueNodes,
-} from '../../services/node-persistence-service.js';
+import { isNodePersistenceEnabled } from '../../services/node-persistence-service.js';
 import {
     isBrowserAgent,
     determineTargetFormat,
@@ -94,6 +90,13 @@ const DOWNLOAD_COUNT_FLUSH_MS = 5 * 60 * 1000;
 const pendingDownloadCounts = new Map(); // key -> { count, firstAt }
 
 export function queueProfileDownloadCount(context, storageAdapter, profile, now = Date.now()) {
+    // 自动流程已砍：拉订阅不再累积/落盘下载计数（计数冻结在现有值，
+    // 手动清空计数仍可用）。保留函数签名兼容调用方与回滚。
+    void context;
+    void storageAdapter;
+    void profile;
+    void now;
+    return false;
     const key = getProfileDownloadCountKey(profile);
     const pending = pendingDownloadCounts.get(key) || { count: 0, firstAt: now };
     pending.count += 1;
@@ -1527,14 +1530,8 @@ export async function handleMisubRequest(context) {
     // D1 节点持久化模式：输出必须反映快照的最新状态，聚合缓存会额外引入最多 12 小时的陈旧窗口，
     // 因此直接重建（重建只读 D1 快照，不请求机场）。
     const persistenceEnabled = isNodePersistenceEnabled(env, config);
-    if (persistenceEnabled) {
-        maybeRefreshDueNodes(context, targetMisubs, { reason: 'subscription' }).catch((error) => {
-            console.warn('[NodePersistence] due refresh check failed:', error?.message || error);
-        });
-        maybeContinueBackfill(context, { requestUrl: request.url }).catch((error) => {
-            console.warn('[NodePersistence] backfill continue failed:', error?.message || error);
-        });
-    }
+    // 自动流程已砍：客户端拉订阅不再顺带到期刷新/推进回填，
+    // 快照只读输出，刷新改由后台手动触发。
 
     const { combinedNodeList, cacheHeaders } = await resolveNodeListWithCache({
         storageAdapter,

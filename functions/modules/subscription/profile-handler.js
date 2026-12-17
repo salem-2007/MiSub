@@ -14,7 +14,6 @@ import {
     ensureSnapshotForOutput,
     getNodeSnapshotForOutput,
     isNodePersistenceEnabled,
-    maybeRefreshDueNodes,
 } from '../../services/node-persistence-service.js';
 import { applyManualNodeName } from '../utils/node-cleaner.js';
 import { mapWithConcurrency } from '../../services/fetch-utils.js';
@@ -218,18 +217,7 @@ export async function handleProfileMode(
         };
     });
 
-    // 预览/嵌套订阅也是一次后端命中：顺便做一次到期检查（后台执行，不阻塞预览）。
-    // 预览同样是一次后端命中：有 waitUntil 就真正后台刷新，没有也绝不阻塞预览。
-    if (isNodePersistenceEnabled(env, settings) && Array.isArray(targetSubscriptions)) {
-        const previewContext = { ...(context || {}), env, config: settings };
-        const dueRun = maybeRefreshDueNodes(previewContext, targetSubscriptions, {
-            reason: 'preview',
-        }).catch((error) =>
-            console.warn('[NodePersistence] preview due refresh failed:', error?.message || error)
-        );
-        if (typeof previewContext.waitUntil === 'function') previewContext.waitUntil(dueRun);
-        else void dueRun;
-    }
+    // 自动流程已砍：预览不再顺带到期刷新，刷新改由后台手动触发。
 
     // 并行获取HTTP订阅节点。
     // D1 节点持久化开启时只读快照，绝不回源机场；否则走实时拉取（失败时回退保护性缓存）。
