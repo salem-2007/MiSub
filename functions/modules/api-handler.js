@@ -22,20 +22,17 @@ import {
     handleLogout,
     createUnauthorizedResponse,
 } from './auth-middleware.js';
-import { sendTgNotification, checkAndNotify } from './notifications.js';
+import { sendTgNotification } from './notifications.js';
 import { invalidateNodeCaches } from '../services/node-cache-service.js';
 import {
     buildSubscriptionNodeCacheKey,
     readSubscriptionNodeCache,
 } from '../services/subscription-service.js';
-import { maybeRunScheduledTasks } from './scheduled-task-runner.js';
 import {
     decorateSubscriptionsWithSnapshots,
     getNodePersistenceCapabilities,
     isNodePersistenceAvailable,
     isNodePersistenceEnabled,
-    maybeRefreshAllDueNodes,
-    maybeContinueBackfill,
     runNextBackfillBatch,
     startNodeBackfill,
     deleteNodeSnapshotsForSubscription,
@@ -450,32 +447,13 @@ export async function handleDataRequest(env, context = null) {
         let misubs = rawMisubs;
         if (persistenceEnabled) {
             misubs = await decorateSubscriptionsWithSnapshots(env, rawMisubs);
-            const taskContext = context || { env };
-            maybeRefreshAllDueNodes({ ...taskContext, env, config }, { reason: 'admin-api' }).catch(
-                (error) =>
-                    console.warn('[NodePersistence] due refresh failed:', error?.message || error)
-            );
-            // 未完成的全量回填也借这次管理端访问继续推进
-            maybeContinueBackfill({ ...taskContext, env, config }).catch((error) =>
-                console.warn('[NodePersistence] backfill continue failed:', error?.message || error)
-            );
+            // 自动流程已砍：打开后台不再顺带到期刷新/推进回填，
+            // 节点快照刷新改由后台手动触发（Cron 手动按钮/单订阅刷新）。
         }
         misubs = await attachSubscriptionNodeCacheMeta(storageAdapter, misubs);
 
-        try {
-            const taskContext = context || { env };
-            const runPromise = maybeRunScheduledTasks(taskContext, { source: 'admin-api' });
-            if (typeof taskContext.waitUntil !== 'function') {
-                runPromise.catch((error) =>
-                    console.warn('[ScheduledTasks] lazy check failed:', error?.message || error)
-                );
-            }
-        } catch (taskError) {
-            console.warn(
-                '[ScheduledTasks] lazy check init failed:',
-                taskError?.message || taskError
-            );
-        }
+        // 自动流程已砍：打开后台不再顺带检查 WebDAV 自动备份，
+        // 备份改由后台手动运行。
         return createJsonResponse({
             misubs: migrateCollectionItems(misubs).items,
             profiles: migrateCollectionItems(profiles).items,
@@ -723,29 +701,8 @@ export async function handleMisubsSave(request, env, context = null) {
             );
         }
 
-        // 临期/流量通知只查本次变化的机场（旧实现每次保存扫全部机场）
-        const changedHttpSubs = finalMisubs.filter(
-            (sub) =>
-                subsResult.changedIds.has(sub.id) &&
-                sub?.enabled &&
-                typeof sub.url === 'string' &&
-                sub.url.startsWith('http')
-        );
-        if (changedHttpSubs.length > 0) {
-            backgroundTasks.push(
-                Promise.all(
-                    changedHttpSubs.map((sub) =>
-                        checkAndNotify(sub, settings, env).catch((notifyError) =>
-                            console.warn(
-                                '[API] Notification failed for subscription:',
-                                sub?.name || sub?.url,
-                                notifyError
-                            )
-                        )
-                    )
-                )
-            );
-        }
+        // 自动流程已砍：保存订阅不再自动发临期/流量通知，
+        // 通知改由后台手动触发刷新时检查。
 
         if (backgroundTasks.length > 0) {
             const background = Promise.all(backgroundTasks).catch((error) =>

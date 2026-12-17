@@ -1016,7 +1016,7 @@ async function handleCronTriggerRequest(env) {
 
         // 与 /cron 走同一条链路：统一由节点快照刷新实现，
         // 不再保留第二套旧版同步实现，避免两套刷新口径分叉。
-        const cronResponse = await handleCronTrigger(env);
+        const cronResponse = await handleCronTrigger(env, { manual: true });
         const cronPayload = await cronResponse.json().catch(() => null);
         if (cronPayload?.skipped) {
             return createJsonResponse(

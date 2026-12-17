@@ -126,7 +126,17 @@ export const CRON_REFRESH_TIMEOUT_MS = 15000;
  * 处理定时任务的通知更新（并行处理版本）
  * 这是 Cron 刷新的唯一实现：/cron、/api/cron/trigger 都走这里。
  */
-export async function handleCronTrigger(env) {
+export async function handleCronTrigger(env, options = {}) {
+    // 自动流程已砍：外部定时服务打 /cron 不再刷新/通知/写存储，
+    // 只有后台手动触发（POST /api/cron/trigger，manual: true）才执行。
+    if (options.manual !== true) {
+        return createJsonResponse({
+            success: true,
+            skipped: true,
+            reason: 'auto_disabled',
+            message: '自动定时刷新已停用，请在后台手动触发',
+        });
+    }
     const { StorageFactory } = await import('../storage-adapter.js');
 
     const storageAdapter = await StorageFactory.createAdapter(

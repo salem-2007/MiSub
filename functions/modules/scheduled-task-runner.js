@@ -37,6 +37,11 @@ async function getStorage(env) {
 }
 
 export async function maybeRunScheduledTasks(context = {}, options = {}) {
+    // 自动流程已砍：请求顺带触发的懒检查不再执行；
+    // 只有手动触发链路（forceCheck/manual）才允许跑 WebDAV 备份检查。
+    if (options.forceCheck !== true && options.manual !== true) {
+        return { skipped: true, reason: 'auto_disabled' };
+    }
     const env = context.env || context;
     if (!env) return { skipped: true, reason: 'missing-env' };
 
