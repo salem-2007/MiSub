@@ -355,7 +355,13 @@ export async function checkEntryIp(ctx, node, options = {}) {
 }
 
 async function maybeAutoExclude(ctx, node, availability, scope) {
-    // 自动排除仅真实代理检测失败触发；轻量/入口失败绝不排除（误报率高）。
+    // 自动流程已砍：检测后不再自动排除节点（设置开关也不再生效），
+    // 排除/恢复改由用户在黑名单里手动操作。检测本身仍为手动发起。
+    void ctx;
+    void node;
+    void availability;
+    void scope;
+    return false;
     if (scope !== 'real-proxy') return false;
     const { autoExcludeEnabled, autoExcludeFailureThreshold } = ctx.nodeInspection.blacklist;
     if (!autoExcludeEnabled) return false;
