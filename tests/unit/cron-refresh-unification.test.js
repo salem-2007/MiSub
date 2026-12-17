@@ -16,7 +16,7 @@ const read = (path) => readFileSync(resolve(rootDir, path), 'utf8');
 describe('cron refresh unification', () => {
     it('API 手动触发与 /cron 共用同一套节点快照刷新', () => {
         const router = read('functions/modules/api-router.js');
-        expect(router).toContain('handleCronTrigger(env)');
+        expect(router).toContain('handleCronTrigger(env, { manual: true })');
         expect(router).not.toContain('_schedule.js');
         expect(router).not.toContain('performSingleSubscriptionSync');
         expect(router).not.toContain('模拟网络请求');

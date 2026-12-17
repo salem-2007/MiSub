@@ -360,7 +360,7 @@ describe('9. 黑名单自动排除只认真实代理检测', () => {
         ).toBe(3);
     });
 
-    it('服务层：轻量连败不排除，真实代理连败才自动排除', async () => {
+    it('服务层：自动排除已砍，轻量/真实代理连败都不自动排除', async () => {
         const store = new Map();
         const makeInspectionCtx = () => ({
             nodeInspection: normalizeNodeInspectionSettings({
@@ -415,8 +415,10 @@ describe('9. 黑名单自动排除只认真实代理检测', () => {
             real = await checkRealProxy(realCtx, node, { persist: false, fetchImpl });
         }
         expect(real.availability.status).toBe('unavailable');
-        expect(real.autoExcluded).toBe(true);
-        expect(Object.keys(realCtx.blacklist.records)).toHaveLength(1);
+        // 自动流程已砍：即使设置开启自动排除，检测后也不自动进黑名单，
+        // 排除改由用户手动操作。
+        expect(real.autoExcluded).toBe(false);
+        expect(Object.keys(realCtx.blacklist.records)).toHaveLength(0);
     });
 
     it('黑名单卡片：大量自动排除时提示一键恢复，服务器强制打码', async () => {

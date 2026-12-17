@@ -349,15 +349,15 @@ describe('security hardening', () => {
             expect(queryResponse.status).not.toBe(401);
             expect(bearerResponse.status).not.toBe(401);
             expect(wrongQueryResponse.status).toBe(401);
-            expect(warnSpy).toHaveBeenCalledWith(
+            // 自动流程已砍：外部 /cron 鉴权通过后也直接跳过，不碰存储、不请求机场。
+            expect(warnSpy).not.toHaveBeenCalledWith(
                 '[Storage] No KV binding found, using noop adapter'
             );
-            // 未启用 D1 节点持久化时，Cron 直接跳过，不发起任何机场请求。
             const skipBody = await queryResponse.clone().json();
             expect(skipBody).toMatchObject({
                 success: true,
                 skipped: true,
-                reason: 'node_persistence_disabled',
+                reason: 'auto_disabled',
             });
         } finally {
             warnSpy.mockRestore();

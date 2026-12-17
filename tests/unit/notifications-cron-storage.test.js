@@ -81,7 +81,7 @@ describe('notifications cron storage helper usage', () => {
             },
         ]);
 
-        const response = await handleCronTrigger({ MISUB_DB: {} });
+        const response = await handleCronTrigger({ MISUB_DB: {} }, { manual: true });
         const payload = await response.json();
 
         expect(payload).toMatchObject({

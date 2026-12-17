@@ -132,21 +132,17 @@ describe('fingerprint cache', () => {
 });
 
 describe('download count coalescing + etag', () => {
-    it('only writes storage after threshold', async () => {
+    it('自动流程已砍：拉订阅不再写下载计数', async () => {
         const storage = {
             get: vi.fn(async () => 100),
             put: vi.fn(async () => true),
         };
         const profile = { id: 'p1' };
-        for (let i = 0; i < 19; i++) {
+        for (let i = 0; i < 30; i++) {
             expect(queueProfileDownloadCount(null, storage, profile, 1000)).toBe(false);
         }
+        expect(storage.get).not.toHaveBeenCalled();
         expect(storage.put).not.toHaveBeenCalled();
-        expect(queueProfileDownloadCount(null, storage, profile, 1000)).toBe(true);
-        await vi.waitFor(() => expect(storage.put).toHaveBeenCalledWith(
-            'misub_profile_download_count_p1',
-            120
-        ));
     });
 
     it('etag matches If-None-Match', () => {
