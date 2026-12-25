@@ -2,6 +2,9 @@
   "name": "misub",
   "version": "2.8.0",
   "private": true,
+  "engines": {
+    "node": ">=22.5"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
@@ -13,7 +16,8 @@
     "test:coverage": "vitest run --coverage --passWithNoTests",
     "format": "prettier --write \"functions/**/*.js\" \"src/**/*.{js,vue}\" \"tests/**/*.js\" \"docs/**/*.md\"",
     "format:check": "prettier --check \"functions/**/*.js\" \"src/**/*.{js,vue}\" \"tests/**/*.js\" \"docs/**/*.md\"",
-    "lint": "eslint functions src"
+    "lint": "eslint functions src",
+    "start:linux": "node server/index.js"
   },
   "dependencies": {
     "@thegw/liquidglass-vue": "^0.5.3",
