@@ -280,17 +280,98 @@ function comparableItem(type, item) {
     return copy;
 }
 
+/**
+ * 稀疏排序序号：只给新插入/被移动的条目赋新值，其余保留原 sortIndex。
+ *
+ * 旧实现每次保存都按位置重编 sortIndex=index：新节点 unshift 到队头
+ * （或删掉靠前的条目）会让后面上千条的 sortIndex 全部 ±1，变化检测
+ * 把它们全判为已修改，整表重写——1700 条时单次保存约 1700 行写
+ * （连 updated_at 索引约 3400），橘子监控一轮多次保存即可烧穿
+ * D1 免费版每日 10 万行写额度（2026-12-21 上午两轮即耗尽）。
+ *
+ * 现在保留已有 sortIndex 的最长严格递增子序列（未动条目零写入），
+ * 其余条目在相邻保留值之间的空隙里均匀取值；队头新条目取
+ * 首个保留值之前的大步长负值，队尾取之后的大步长正值。
+ * 顺序仍由 sortIndex 唯一决定，读侧排序口径不变。
+ */
+const SORT_INDEX_STEP = 1024;
+
+export function assignSparseSortIndexes(items) {
+    const values = items.map((item) =>
+        Number.isFinite(Number(item?.sortIndex)) && item?.sortIndex !== null && item?.sortIndex !== undefined && item?.sortIndex !== ''
+            ? Number(item.sortIndex)
+            : null
+    );
+    // 最长严格递增子序列（保留集）：patience sorting + 前驱回溯
+    const tails = []; // tails[k] = 长度 k+1 的递增子序列末尾条目下标
+    const prev = new Array(items.length).fill(-1);
+    for (let i = 0; i < items.length; i += 1) {
+        if (values[i] === null) continue;
+        let lo = 0;
+        let hi = tails.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (values[tails[mid]] < values[i]) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo > 0) prev[i] = tails[lo - 1];
+        tails[lo] = i;
+    }
+    const keep = new Set();
+    for (let i = tails.length ? tails[tails.length - 1] : -1; i !== -1; i = prev[i]) {
+        keep.add(i);
+    }
+
+    const result = new Array(items.length);
+    let i = 0;
+    while (i < items.length) {
+        if (keep.has(i)) {
+            result[i] = values[i];
+            i += 1;
+            continue;
+        }
+        // 一段连续待赋值的条目 [i, j)，左右锚点为保留值（或无）
+        let j = i;
+        while (j < items.length && !keep.has(j)) j += 1;
+        const count = j - i;
+        const left = i > 0 ? result[i - 1] : null;
+        const right = j < items.length ? values[j] : null;
+        for (let k = 0; k < count; k += 1) {
+            if (left !== null && right !== null) {
+                result[i + k] = left + ((right - left) * (k + 1)) / (count + 1);
+            } else if (right !== null) {
+                result[i + k] = right - SORT_INDEX_STEP * (count - k);
+            } else if (left !== null) {
+                result[i + k] = left + SORT_INDEX_STEP * (k + 1);
+            } else {
+                result[i + k] = SORT_INDEX_STEP * (i + k);
+            }
+        }
+        i = j;
+    }
+    // 空隙耗尽（浮点精度下相邻值相等）时整表按大步长重编，保序优先；
+    // 正常插入/删除永远走不到这里。
+    for (let k = 1; k < result.length; k += 1) {
+        if (!(result[k] > result[k - 1])) {
+            return items.map((_, index) => SORT_INDEX_STEP * index);
+        }
+    }
+    return result;
+}
+
 function normalizeCollectionForSave(type, items) {
     if (!Array.isArray(items)) return items;
+    const migrated = migrateCollectionItems(items).items;
+    const sortIndexes = assignSparseSortIndexes(migrated);
     if (type === 'profiles') {
-        return migrateCollectionItems(items).items.map((profile, index) => ({
+        return migrated.map((profile, index) => ({
             ...normalizeProfile(profile),
-            sortIndex: index,
+            sortIndex: sortIndexes[index],
         }));
     }
-    return migrateCollectionItems(items).items.map((sub, index) => ({
+    return migrated.map((sub, index) => ({
         ...stripTransientSubscriptionFields(sub),
-        sortIndex: index,
+        sortIndex: sortIndexes[index],
     }));
 }
 
